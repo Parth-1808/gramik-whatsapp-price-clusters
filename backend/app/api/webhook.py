@@ -30,28 +30,9 @@ from app.services.transport import (
     realtime_hub,
     verify_meta_signature,
 )
+from app.services.whatsapp_bot import WhatsAppBotEngine
 
 router = APIRouter(tags=["whatsapp"])
-
-
-def _handle_baseline_bot_reply(body: str, state: str, language: str) -> tuple[str, str]:
-    """Temporary Annexure-A compliant reply handler until M4 state machine plugs in."""
-    if state in {"NEW", "ONBOARD_LANGUAGE"}:
-        return (
-            "Gramik mein swagat hai! Language chunein:\n1. Hindi\n2. English",
-            "ONBOARD_LANGUAGE",
-        )
-    if language == "en":
-        return (
-            f"Received: '{body}'. Reply with product name (e.g. 'DAP rate') or 3. Talk to agent",
-            "IDLE",
-        )
-    return (
-        "Gramik mein aapka swagat hai!\n"
-        "Rate ke liye product likhein (jaise 'DAP ka rate')\n"
-        "1. Order karein 2. Aur products 3. Agent se baat karein",
-        "IDLE",
-    )
 
 
 def process_whatsapp_payload(
@@ -61,6 +42,7 @@ def process_whatsapp_payload(
 ) -> dict[str, Any]:
     """Process a Meta WhatsApp Cloud API webhook payload idempotently."""
     transport = WhatsAppTransport(settings=settings)
+    bot_engine = WhatsAppBotEngine(settings=settings)
     processed = 0
     duplicates_skipped = 0
     outbound_replies: list[dict[str, Any]] = []
@@ -117,30 +99,16 @@ def process_whatsapp_payload(
                     },
                 )
 
-                reply_text, next_state = _handle_baseline_bot_reply(
-                    body=body_text,
-                    state=conversation.state,
-                    language=retailer.language,
-                )
-                conversation.state = next_state
-                conversation.updated_at = utcnow()
-                delivery = transport.send_text(
+                replies = bot_engine.handle_inbound(
                     db=db,
-                    conversation=conversation,
                     retailer=retailer,
-                    body=reply_text,
-                    direction="outbound_bot",
+                    conversation=conversation,
+                    raw_body=body_text,
+                    msg_type=msg_type,
+                    msg_meta=msg_meta,
+                    transport=transport,
                 )
-                outbound_replies.append(
-                    {
-                        "retailer_id": retailer.id,
-                        "phone": retailer.phone,
-                        "state": conversation.state,
-                        "body": reply_text,
-                        "wa_message_id": delivery.wa_message_id,
-                        "channel": delivery.channel,
-                    }
-                )
+                outbound_replies.extend(replies)
                 processed += 1
 
     db.commit()
@@ -202,6 +170,7 @@ def send_from_whatsapp_simulator(
                     id=f"audio.{uuid.uuid4().hex[:12]}",
                     mime_type="audio/ogg",
                     transcript_hint=req.audio_transcript_hint or req.body,
+                    audio_base64=req.audio_base64,
                 ),
             }
         )

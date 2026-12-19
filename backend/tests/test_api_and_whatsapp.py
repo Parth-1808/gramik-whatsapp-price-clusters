@@ -173,6 +173,6 @@ def test_simulator_and_rest_apis_end_to_end(
     assert sim_resp.json()["processed"] == 1
 
     msgs = client.get(f"/api/retailers/{retailer_id}/messages").json()
-    assert len(msgs) == 2
-    assert msgs[0]["direction"] == "inbound"
-    assert msgs[1]["direction"] == "outbound_bot"
+    assert len(msgs) >= 2
+    assert msgs[-2]["direction"] == "inbound"
+    assert msgs[-1]["direction"] == "outbound_bot"

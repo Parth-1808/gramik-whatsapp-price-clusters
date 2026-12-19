@@ -24,6 +24,7 @@ class MetaAudioContent(BaseModel):
     id: str | None = None
     mime_type: str | None = None
     transcript_hint: str | None = None
+    audio_base64: str | None = None
 
 
 class MetaButtonContent(BaseModel):
@@ -59,7 +60,11 @@ class MetaInboundMessage(BaseModel):
         if self.type == "audio" and self.audio:
             meta["audio_id"] = self.audio.id
             meta["mime_type"] = self.audio.mime_type
+            if self.audio.audio_base64:
+                meta["audio_base64"] = self.audio.audio_base64
             hint = (self.audio.transcript_hint or "").strip()
+            if hint:
+                meta["transcript_hint"] = hint
             return hint, "audio", meta
         return "", self.type, meta
 
@@ -105,4 +110,5 @@ class SimulatorInboundRequest(BaseModel):
     msg_type: str = "text"
     profile_name: str = ""
     audio_transcript_hint: str | None = None
+    audio_base64: str | None = None
     wa_message_id: str | None = None

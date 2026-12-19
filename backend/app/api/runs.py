@@ -9,8 +9,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.base import get_db
-from app.db.models import Location, PriceRun, Product
+from app.db.models import Cluster, Location, PriceAlertLog, PriceRun, Product, Retailer
 from app.schemas.api import CsvIngestRequest, PriceRunOut, TriggerPriceRunRequest
+from app.services.alerts import AlertService
 from app.services.clustering import ClusteringService
 from app.services.price_feed import PriceFeedService
 from app.services.transport import realtime_hub
@@ -82,8 +83,15 @@ def trigger_price_run(
         idempotency_key=req.idempotency_key,
     )
     cluster_summary = None
+    alert_summary = None
     if not result.duplicate_skipped:
         cluster_summary = cluster_service.recompute(db, run_id=result.run_id)
+        alert_summary = AlertService().dispatch_for_run(
+            db,
+            run_id=result.run_id,
+            candidate_cluster_ids=cluster_summary.changed_cluster_ids or None,
+            ignore_cooldown=req.ignore_alert_cooldown,
+        )
         realtime_hub.broadcast_sync(
             "cluster_updated",
             {
@@ -124,6 +132,15 @@ def trigger_price_run(
             if cluster_summary
             else None
         ),
+        "alerts": (
+            {
+                "clusters_triggered": alert_summary.clusters_triggered,
+                "alerts_sent": alert_summary.alerts_sent,
+                "skipped_cooldown": alert_summary.skipped_cooldown,
+            }
+            if alert_summary
+            else None
+        ),
     }
 
 
@@ -159,11 +176,17 @@ def ingest_live_price_ticks(
     )
 
     cluster_summary = None
+    alert_summary = None
     if tick_result.run_id is not None and tick_result.affected_groups:
         cluster_summary = ClusteringService().recompute(
             db=db,
             run_id=tick_result.run_id,
             comparable_groups=tick_result.affected_groups,
+        )
+        alert_summary = AlertService().dispatch_for_run(
+            db,
+            run_id=tick_result.run_id,
+            candidate_cluster_ids=cluster_summary.changed_cluster_ids or None,
         )
         realtime_hub.broadcast_sync(
             "cluster_updated",
@@ -202,6 +225,16 @@ def ingest_live_price_ticks(
             if cluster_summary
             else None
         ),
+        "alerts": (
+            {
+                "clusters_triggered": alert_summary.clusters_triggered,
+                "alerts_sent": alert_summary.alerts_sent,
+                "skipped_cooldown": alert_summary.skipped_cooldown,
+                "skipped_duplicate": alert_summary.skipped_duplicate,
+            }
+            if alert_summary
+            else None
+        ),
     }
 
 
@@ -223,6 +256,11 @@ def upload_csv_prices(
 
     if not result.duplicate_skipped:
         summary = ClusteringService().recompute(db, run_id=result.run_id)
+        AlertService().dispatch_for_run(
+            db,
+            run_id=result.run_id,
+            candidate_cluster_ids=summary.changed_cluster_ids or None,
+        )
         realtime_hub.broadcast_sync(
             "cluster_updated",
             {
@@ -250,3 +288,35 @@ def upload_csv_prices(
         "duplicate_skipped": result.duplicate_skipped,
         "idempotency_key": result.idempotency_key,
     }
+
+
+@router.get("/alerts")
+def list_price_alerts(
+    limit: int = Query(default=60, ge=1, le=200),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    """Audit log of dispatched non-spam price alerts (M5)."""
+    rows = db.execute(
+        select(PriceAlertLog, Cluster.label, Retailer.shop_name, Retailer.district)
+        .join(Cluster, PriceAlertLog.cluster_id == Cluster.id)
+        .join(Retailer, PriceAlertLog.retailer_id == Retailer.id)
+        .order_by(PriceAlertLog.id.desc())
+        .limit(limit)
+    ).all()
+    return [
+        {
+            "id": log.id,
+            "run_id": log.run_id,
+            "cluster_id": log.cluster_id,
+            "cluster_label": label,
+            "retailer_id": log.retailer_id,
+            "shop_name": shop_name,
+            "district": district,
+            "old_avg_price": float(log.old_avg_price),
+            "new_avg_price": float(log.new_avg_price),
+            "delta_pct": log.delta_pct,
+            "message_id": log.message_id,
+            "sent_at": log.sent_at,
+        }
+        for log, label, shop_name, district in rows
+    ]

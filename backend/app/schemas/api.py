@@ -57,6 +57,7 @@ class TriggerPriceRunRequest(BaseModel):
     shock_group: str | None = None
     shock_pct: float = Field(default=0.0, ge=-30.0, le=30.0)
     idempotency_key: str | None = None
+    ignore_alert_cooldown: bool = False
 
 
 class CsvIngestRequest(BaseModel):

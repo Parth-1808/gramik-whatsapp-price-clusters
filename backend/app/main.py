@@ -12,6 +12,7 @@ from app.api import catalog, clusters, retailers, runs, webhook, ws
 from app.config import Settings, get_settings
 from app.db.base import SessionLocal, check_db_health, init_db
 from app.db.supabase_client import get_supabase_client
+from app.services.alerts import AlertService
 from app.services.clustering import ClusteringService
 from app.services.price_feed import PriceFeedService, compute_hourly_slot_key
 from app.services.transport import realtime_hub
@@ -36,6 +37,11 @@ def _scheduled_price_feed_job() -> None:
             )
             if not result.duplicate_skipped:
                 summary = ClusteringService().recompute(db, run_id=result.run_id)
+                AlertService().dispatch_for_run(
+                    db,
+                    run_id=result.run_id,
+                    candidate_cluster_ids=summary.changed_cluster_ids or None,
+                )
                 realtime_hub.broadcast_sync(
                     "cluster_updated",
                     {
@@ -72,6 +78,11 @@ def _live_market_tick_job() -> None:
                     db,
                     run_id=tick_result.run_id,
                     comparable_groups=tick_result.affected_groups,
+                )
+                AlertService().dispatch_for_run(
+                    db,
+                    run_id=tick_result.run_id,
+                    candidate_cluster_ids=summary.changed_cluster_ids or None,
                 )
                 realtime_hub.broadcast_sync(
                     "live_tick_applied",
