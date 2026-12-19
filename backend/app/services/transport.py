@@ -85,10 +85,11 @@ def normalize_phone(phone: str) -> str:
 
 @dataclass(frozen=True)
 class OutboundDeliveryResult:
-    message_id: int
+    message_id: int | None
     wa_message_id: str
     channel: str
     delivered: bool
+    message: Message | None = None
 
 
 class WhatsAppTransport:
@@ -107,6 +108,8 @@ class WhatsAppTransport:
         msg_type: str = "text",
         agent_id: int | None = None,
         metadata: dict[str, Any] | None = None,
+        auto_flush: bool = True,
+        broadcast: bool = True,
     ) -> OutboundDeliveryResult:
         """Persist outbound message, send via Meta API if configured, and broadcast via WebSocket."""
         meta_payload = dict(metadata or {})
@@ -146,8 +149,23 @@ class WhatsAppTransport:
             timestamp=utcnow(),
         )
         db.add(msg)
-        db.flush()
+        if auto_flush:
+            db.flush()
 
+        if broadcast and auto_flush:
+            self.broadcast_message(conversation=conversation, retailer=retailer, msg=msg)
+
+        return OutboundDeliveryResult(
+            message_id=msg.id,
+            wa_message_id=wa_message_id,
+            channel=channel,
+            delivered=delivered,
+            message=msg,
+        )
+
+    @staticmethod
+    def broadcast_message(conversation: Conversation, retailer: Retailer, msg: Message) -> None:
+        """Broadcast a flushed message event over WebSockets."""
         realtime_hub.broadcast_sync(
             "whatsapp_message",
             {
@@ -155,19 +173,13 @@ class WhatsAppTransport:
                 "conversation_id": conversation.id,
                 "retailer_id": retailer.id,
                 "phone": retailer.phone,
-                "direction": direction,
-                "msg_type": msg_type,
-                "body": body,
+                "direction": msg.direction,
+                "msg_type": msg.msg_type,
+                "body": msg.body,
                 "state": conversation.state,
-                "wa_message_id": wa_message_id,
+                "wa_message_id": msg.wa_message_id,
                 "timestamp": msg.timestamp.isoformat(),
             },
-        )
-        return OutboundDeliveryResult(
-            message_id=msg.id,
-            wa_message_id=wa_message_id,
-            channel=channel,
-            delivered=delivered,
         )
 
     def _send_meta_cloud_message(self, to_phone: str, body: str) -> tuple[str, bool, str | None]:

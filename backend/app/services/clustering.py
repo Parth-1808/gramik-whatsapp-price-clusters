@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 from sklearn.cluster import AgglomerativeClustering
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select, tuple_
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
@@ -175,8 +175,13 @@ class ClusteringService:
                 if pc.sku_id in products
             }
 
-        # Load recent 25 price history observations per (sku_id, location_id) in 1 query.
-        history_map = self._load_recent_history(db, up_to_run_id=run_id)
+        # Load recent price history observations scoped to target SKUs in 1 query.
+        target_sku_ids_for_hist = (
+            sorted({pc.sku_id for pc in current_rows}) if comparable_groups else None
+        )
+        history_map = self._load_recent_history(
+            db, up_to_run_id=run_id, sku_ids=target_sku_ids_for_hist
+        )
 
         # Group SKU-locations into comparable product markets.
         grouped_points: dict[str, list[MemberPoint]] = defaultdict(list)
@@ -239,7 +244,11 @@ class ClusteringService:
         target_sku_ids = sorted({p.sku_id for pts in grouped_points.values() for p in pts})
         if target_sku_ids:
             db.execute(delete(ClusterMember).where(ClusterMember.sku_id.in_(target_sku_ids)))
-            db.flush()
+
+        existing_hist_map: dict[int, ClusterHistory] = {
+            ch.cluster_id: ch
+            for ch in db.scalars(select(ClusterHistory).where(ClusterHistory.run_id == run_id)).all()
+        }
 
         for group_name, points in sorted(grouped_points.items()):
             new_partitions = self._cluster_group(points)
@@ -314,7 +323,8 @@ class ClusteringService:
                 old_c.updated_at = now
                 new_membership_assignment.append((old_c, members))
 
-            # 3) Create newly split/discovered clusters
+            # 3) Create newly split/discovered clusters (single batch flush per group)
+            pending_new: list[tuple[Cluster, list[MemberPoint], str, Decimal, Decimal, Decimal, Agent]] = []
             for members in unmatched_new:
                 prices = [m.price for m in members]
                 new_min = Decimal(f"{min(prices):.2f}")
@@ -337,28 +347,31 @@ class ClusteringService:
                     updated_at=now,
                 )
                 db.add(cluster)
-                db.flush()
-                created_count += 1
-                changed_cluster_ids.add(cluster.id)
+                pending_new.append((cluster, members, new_label, new_min, new_max, new_avg, chosen_agent))
 
-                db.add(
-                    ClusterChangeLog(
-                        run_id=run_id,
-                        cluster_id=cluster.id,
-                        change_type="created",
-                        details={
-                            "comparable_group": group_name,
-                            "label": new_label,
-                            "member_count": len(members),
-                            "min_price": float(new_min),
-                            "max_price": float(new_max),
-                            "avg_price": float(new_avg),
-                            "agent_name": chosen_agent.name,
-                        },
-                        created_at=now,
+            if pending_new:
+                db.flush()
+                for cluster, members, new_label, new_min, new_max, new_avg, chosen_agent in pending_new:
+                    created_count += 1
+                    changed_cluster_ids.add(cluster.id)
+                    db.add(
+                        ClusterChangeLog(
+                            run_id=run_id,
+                            cluster_id=cluster.id,
+                            change_type="created",
+                            details={
+                                "comparable_group": group_name,
+                                "label": new_label,
+                                "member_count": len(members),
+                                "min_price": float(new_min),
+                                "max_price": float(new_max),
+                                "avg_price": float(new_avg),
+                                "agent_name": chosen_agent.name,
+                            },
+                            created_at=now,
+                        )
                     )
-                )
-                new_membership_assignment.append((cluster, members))
+                    new_membership_assignment.append((cluster, members))
 
             # 4) Persist new memberships and detect member_moved events
             for cluster, members in new_membership_assignment:
@@ -401,24 +414,19 @@ class ClusteringService:
                         )
 
                 # Record/update ClusterHistory snapshot for 24h cluster trend chart (Bonus #1)
-                existing_hist = db.scalar(
-                    select(ClusterHistory).where(
-                        ClusterHistory.run_id == run_id,
-                        ClusterHistory.cluster_id == cluster.id,
-                    )
-                )
+                existing_hist = existing_hist_map.get(cluster.id)
                 if existing_hist is None:
-                    db.add(
-                        ClusterHistory(
-                            run_id=run_id,
-                            cluster_id=cluster.id,
-                            min_price=cluster.min_price,
-                            max_price=cluster.max_price,
-                            avg_price=cluster.avg_price,
-                            member_count=len(members),
-                            recorded_at=now,
-                        )
+                    hist_row = ClusterHistory(
+                        run_id=run_id,
+                        cluster_id=cluster.id,
+                        min_price=cluster.min_price,
+                        max_price=cluster.max_price,
+                        avg_price=cluster.avg_price,
+                        member_count=len(members),
+                        recorded_at=now,
                     )
+                    db.add(hist_row)
+                    existing_hist_map[cluster.id] = hist_row
                 else:
                     existing_hist.min_price = cluster.min_price
                     existing_hist.max_price = cluster.max_price
@@ -431,7 +439,7 @@ class ClusteringService:
             self.sync_retailer_clusters(db)
         db.commit()
 
-        active_total = len(db.scalars(select(Cluster.id).where(Cluster.is_active.is_(True))).all())
+        active_total = db.scalar(select(func.count(Cluster.id)).where(Cluster.is_active.is_(True))) or 0
         return ClusteringSummary(
             run_id=run_id,
             groups_processed=len(grouped_points),
@@ -444,8 +452,10 @@ class ClusteringService:
         )
 
     def sync_retailer_clusters(self, db: Session) -> int:
-        """Link every retailer to active clusters matching their preferred SKUs + district."""
-        db.execute(delete(RetailerCluster))
+        """Link every retailer to active clusters via diff-only updates (avoids rewrite churn)."""
+        existing_pairs: set[tuple[int, int]] = set(
+            db.execute(select(RetailerCluster.retailer_id, RetailerCluster.cluster_id)).all()
+        )
         retailers = db.scalars(select(Retailer)).all()
         locations = {loc.district: loc.id for loc in db.scalars(select(Location)).all()}
 
@@ -456,37 +466,48 @@ class ClusteringService:
             sku_loc_to_cluster[(cm.sku_id, cm.location_id)] = cm.cluster_id
             sku_to_clusters[cm.sku_id].add(cm.cluster_id)
 
-        links_added = 0
-        now = utcnow()
-        seen_pairs: set[tuple[int, int]] = set()
+        desired_pairs: set[tuple[int, int]] = set()
         for retailer in retailers:
             loc_id = locations.get(retailer.district)
             pref_skus = list(retailer.preferred_skus or [])
             if not pref_skus and loc_id is not None:
-                # For newly onboarded retailers without preferred SKUs yet, link top district clusters.
-                for (s_id, l_id), c_id in sku_loc_to_cluster.items():
-                    if l_id == loc_id and (retailer.id, c_id) not in seen_pairs:
-                        seen_pairs.add((retailer.id, c_id))
-                        db.add(RetailerCluster(retailer_id=retailer.id, cluster_id=c_id, subscribed_at=now))
-                        links_added += 1
-                        if len([p for p in seen_pairs if p[0] == retailer.id]) >= 3:
+                retailer_links = 0
+                for (_s_id, l_id), c_id in sku_loc_to_cluster.items():
+                    if l_id == loc_id and (retailer.id, c_id) not in desired_pairs:
+                        desired_pairs.add((retailer.id, c_id))
+                        retailer_links += 1
+                        if retailer_links >= 3:
                             break
                 continue
 
             for sku_id in pref_skus:
                 if loc_id is not None and (sku_id, loc_id) in sku_loc_to_cluster:
-                    c_id = sku_loc_to_cluster[(sku_id, loc_id)]
-                    if (retailer.id, c_id) not in seen_pairs:
-                        seen_pairs.add((retailer.id, c_id))
-                        db.add(RetailerCluster(retailer_id=retailer.id, cluster_id=c_id, subscribed_at=now))
-                        links_added += 1
+                    desired_pairs.add((retailer.id, sku_loc_to_cluster[(sku_id, loc_id)]))
                 else:
                     for c_id in sku_to_clusters.get(sku_id, set()):
-                        if (retailer.id, c_id) not in seen_pairs:
-                            seen_pairs.add((retailer.id, c_id))
-                            db.add(RetailerCluster(retailer_id=retailer.id, cluster_id=c_id, subscribed_at=now))
-                            links_added += 1
-        return links_added
+                        desired_pairs.add((retailer.id, c_id))
+
+        to_remove = sorted(existing_pairs - desired_pairs)
+        if to_remove:
+            # Batch tuple IN deletes in chunks to stay below parameter limits across drivers.
+            for idx in range(0, len(to_remove), 200):
+                chunk = to_remove[idx : idx + 200]
+                db.execute(
+                    delete(RetailerCluster).where(
+                        tuple_(RetailerCluster.retailer_id, RetailerCluster.cluster_id).in_(chunk)
+                    )
+                )
+
+        now = utcnow()
+        to_add = sorted(desired_pairs - existing_pairs)
+        if to_add:
+            db.add_all(
+                [
+                    RetailerCluster(retailer_id=r_id, cluster_id=c_id, subscribed_at=now)
+                    for r_id, c_id in to_add
+                ]
+            )
+        return len(desired_pairs)
 
     def _cluster_group(self, points: list[MemberPoint]) -> list[list[MemberPoint]]:
         """Cluster one comparable product group using weighted level + co-movement distance."""
@@ -591,13 +612,16 @@ class ClusteringService:
         self,
         db: Session,
         up_to_run_id: int,
+        sku_ids: list[int] | None = None,
     ) -> dict[tuple[int, int], list[float]]:
         """Load price observations up to up_to_run_id ordered chronologically per SKU-location."""
-        rows = db.execute(
+        stmt = (
             select(PriceHistory.sku_id, PriceHistory.location_id, PriceHistory.price)
             .where(PriceHistory.run_id <= up_to_run_id)
-            .order_by(PriceHistory.run_id.asc(), PriceHistory.id.asc())
-        ).all()
+        )
+        if sku_ids:
+            stmt = stmt.where(PriceHistory.sku_id.in_(sku_ids))
+        rows = db.execute(stmt.order_by(PriceHistory.run_id.asc(), PriceHistory.id.asc())).all()
         hist: dict[tuple[int, int], list[float]] = defaultdict(list)
         for sku_id, location_id, price in rows:
             hist[(sku_id, location_id)].append(float(price))

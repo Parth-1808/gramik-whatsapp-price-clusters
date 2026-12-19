@@ -27,6 +27,7 @@ from app.db.models import (
     PriceLock,
     Product,
     Retailer,
+    RetailerCluster,
     utcnow,
 )
 from app.services.routing import DeliveryRoutingService
@@ -103,43 +104,138 @@ def get_agent_queue(
     if not convs:
         return []
 
+    conv_ids = [c.id for c in convs]
+    retailer_ids = list({c.retailer_id for c in convs})
+    now = utcnow()
+
     agents = {a.id: a for a in db.scalars(select(Agent)).all()}
     products = {p.id: p for p in db.scalars(select(Product)).all()}
     locations = {loc.id: loc for loc in db.scalars(select(Location)).all()}
     prices = {(pc.sku_id, pc.location_id): float(pc.price) for pc in db.scalars(select(PriceCurrent)).all()}
-    now = utcnow()
+    retailers = {
+        r.id: r for r in db.scalars(select(Retailer).where(Retailer.id.in_(retailer_ids))).all()
+    }
 
-    queue_items: list[dict[str, Any]] = []
-    for conv in convs:
-        retailer = db.get(Retailer, conv.retailer_id)
-        if retailer is None:
-            continue
+    # Bulk-load clusters and map active fallback cluster per retailer when conv.cluster_id is stale/inactive.
+    all_clusters = {c.id: c for c in db.scalars(select(Cluster)).all()}
+    active_cluster_by_retailer: dict[int, int] = {}
+    for rc in db.scalars(
+        select(RetailerCluster).where(RetailerCluster.retailer_id.in_(retailer_ids))
+    ).all():
+        cl = all_clusters.get(rc.cluster_id)
+        if cl is not None and cl.is_active and rc.retailer_id not in active_cluster_by_retailer:
+            active_cluster_by_retailer[rc.retailer_id] = cl.id
 
-        cluster = db.get(Cluster, conv.cluster_id) if conv.cluster_id else None
-        cluster_data = None
-        if cluster is not None:
-            members = [
+    def _resolve_cluster(conv: Conversation) -> Cluster | None:
+        cl = all_clusters.get(conv.cluster_id) if conv.cluster_id else None
+        if cl is not None and cl.is_active:
+            return cl
+        fallback_id = active_cluster_by_retailer.get(conv.retailer_id)
+        if fallback_id is not None:
+            return all_clusters.get(fallback_id)
+        return cl
+
+    resolved_clusters = {conv.id: _resolve_cluster(conv) for conv in convs}
+    cluster_ids = list({cl.id for cl in resolved_clusters.values() if cl is not None})
+
+    members_by_cluster: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    trend_by_cluster: dict[int, list[ClusterHistory]] = defaultdict(list)
+    if cluster_ids:
+        for cm in db.scalars(
+            select(ClusterMember).where(ClusterMember.cluster_id.in_(cluster_ids))
+        ).all():
+            members_by_cluster[cm.cluster_id].append(
                 {
                     "sku_id": cm.sku_id,
                     "sku_name": products[cm.sku_id].name if cm.sku_id in products else str(cm.sku_id),
                     "district": locations[cm.location_id].district if cm.location_id in locations else "",
                     "price": prices.get((cm.sku_id, cm.location_id), 0.0),
                 }
-                for cm in db.scalars(select(ClusterMember).where(ClusterMember.cluster_id == cluster.id)).all()
-            ]
-            trend_rows = db.scalars(
-                select(ClusterHistory)
-                .where(ClusterHistory.cluster_id == cluster.id)
-                .order_by(ClusterHistory.recorded_at.desc(), ClusterHistory.id.desc())
-                .limit(24)
-            ).all()
+            )
+        for ch_row in db.scalars(
+            select(ClusterHistory)
+            .where(ClusterHistory.cluster_id.in_(cluster_ids))
+            .order_by(ClusterHistory.recorded_at.desc(), ClusterHistory.id.desc())
+        ).all():
+            bucket = trend_by_cluster[ch_row.cluster_id]
+            if len(bucket) < 24:
+                bucket.append(ch_row)
+
+    latest_lock_by_retailer: dict[int, PriceLock] = {}
+    for lock in db.scalars(
+        select(PriceLock)
+        .where(PriceLock.retailer_id.in_(retailer_ids), PriceLock.status == "active")
+        .order_by(PriceLock.id.desc())
+    ).all():
+        if lock.retailer_id not in latest_lock_by_retailer:
+            latest_lock_by_retailer[lock.retailer_id] = lock
+
+    latest_order_by_retailer: dict[int, Order] = {}
+    for order in db.scalars(
+        select(Order)
+        .where(Order.retailer_id.in_(retailer_ids))
+        .order_by(Order.id.desc())
+    ).all():
+        if order.retailer_id not in latest_order_by_retailer:
+            latest_order_by_retailer[order.retailer_id] = order
+
+    order_ids = [o.id for o in latest_order_by_retailer.values()]
+    stop_by_order: dict[int, DeliveryStop] = {}
+    route_by_id: dict[int, DeliveryRoute] = {}
+    latest_txn_by_order: dict[int, PaymentTransaction] = {}
+    if order_ids:
+        for st in db.scalars(select(DeliveryStop).where(DeliveryStop.order_id.in_(order_ids))).all():
+            stop_by_order[st.order_id] = st
+        route_ids = list({st.route_id for st in stop_by_order.values()})
+        if route_ids:
+            route_by_id = {
+                rt.id: rt for rt in db.scalars(select(DeliveryRoute).where(DeliveryRoute.id.in_(route_ids))).all()
+            }
+        for txn in db.scalars(
+            select(PaymentTransaction)
+            .where(PaymentTransaction.order_id.in_(order_ids))
+            .order_by(PaymentTransaction.id.desc())
+        ).all():
+            if txn.order_id not in latest_txn_by_order:
+                latest_txn_by_order[txn.order_id] = txn
+
+    # Bulk-load latest 20 messages per conversation via window function.
+    msg_rank = func.row_number().over(
+        partition_by=Message.conversation_id,
+        order_by=(Message.timestamp.desc(), Message.id.desc()),
+    ).label("rn")
+    ranked_msgs = (
+        select(Message.id.label("mid"), msg_rank)
+        .where(Message.conversation_id.in_(conv_ids))
+        .subquery()
+    )
+    msgs_by_conv: dict[int, list[Message]] = defaultdict(list)
+    for m in db.scalars(
+        select(Message)
+        .join(ranked_msgs, Message.id == ranked_msgs.c.mid)
+        .where(ranked_msgs.c.rn <= 20)
+        .order_by(Message.conversation_id, Message.timestamp.asc(), Message.id.asc())
+    ).all():
+        msgs_by_conv[m.conversation_id].append(m)
+
+    queue_items: list[dict[str, Any]] = []
+    for conv in convs:
+        retailer = retailers.get(conv.retailer_id)
+        if retailer is None:
+            continue
+
+        cluster = resolved_clusters.get(conv.id)
+        cluster_data = None
+        if cluster is not None:
+            members = sorted(members_by_cluster.get(cluster.id, []), key=lambda m: m["price"])
+            trend_rows = trend_by_cluster.get(cluster.id, [])
             cluster_data = {
                 "id": cluster.id,
                 "label": cluster.label,
                 "min_price": float(cluster.min_price),
                 "max_price": float(cluster.max_price),
                 "avg_price": float(cluster.avg_price),
-                "members": sorted(members, key=lambda m: m["price"]),
+                "members": members,
                 "trend_24h": [
                     {
                         "run_id": tr.run_id,
@@ -152,11 +248,7 @@ def get_agent_queue(
                 ],
             }
 
-        active_lock = db.scalar(
-            select(PriceLock)
-            .where(PriceLock.retailer_id == retailer.id, PriceLock.status == "active")
-            .order_by(PriceLock.id.desc())
-        )
+        active_lock = latest_lock_by_retailer.get(retailer.id)
         lock_data = None
         if active_lock is not None and _as_utc(active_lock.expires_at) > now:
             lock_prod = products.get(active_lock.sku_id)
@@ -168,15 +260,13 @@ def get_agent_queue(
                 "seconds_remaining": int((_as_utc(active_lock.expires_at) - now).total_seconds()),
             }
 
-        latest_order = db.scalar(
-            select(Order).where(Order.retailer_id == retailer.id).order_by(Order.id.desc())
-        )
+        latest_order = latest_order_by_retailer.get(retailer.id)
         order_data = None
         pending_payment = None
         if latest_order is not None:
-            stop = db.scalar(select(DeliveryStop).where(DeliveryStop.order_id == latest_order.id))
-            route = db.get(DeliveryRoute, stop.route_id) if stop else None
-            store = db.get(Location, route.dark_store_id) if route else db.get(Location, latest_order.location_id)
+            stop = stop_by_order.get(latest_order.id)
+            route = route_by_id.get(stop.route_id) if stop else None
+            store = locations.get(route.dark_store_id) if route else locations.get(latest_order.location_id)
             order_data = {
                 "id": latest_order.id,
                 "order_number": latest_order.order_number,
@@ -188,11 +278,7 @@ def get_agent_queue(
                 "stop_sequence": stop.stop_sequence if stop else None,
                 "eta_window": stop.eta_window if stop else None,
             }
-            txn = db.scalar(
-                select(PaymentTransaction)
-                .where(PaymentTransaction.order_id == latest_order.id)
-                .order_by(PaymentTransaction.id.desc())
-            )
+            txn = latest_txn_by_order.get(latest_order.id)
             if txn is not None:
                 pending_payment = {
                     "id": txn.id,
@@ -203,12 +289,7 @@ def get_agent_queue(
                     "status": txn.status,
                 }
 
-        msgs = db.scalars(
-            select(Message)
-            .where(Message.conversation_id == conv.id)
-            .order_by(Message.timestamp.desc(), Message.id.desc())
-            .limit(20)
-        ).all()
+        msgs = msgs_by_conv.get(conv.id, [])
         assigned_agent = agents.get(conv.agent_id) if conv.agent_id else None
         primary_agent = agents.get(conv.primary_agent_id) if conv.primary_agent_id else None
 
@@ -245,7 +326,7 @@ def get_agent_queue(
                         "metadata_json": dict(m.metadata_json or {}),
                         "timestamp": m.timestamp,
                     }
-                    for m in reversed(msgs)
+                    for m in msgs
                 ],
             }
         )
