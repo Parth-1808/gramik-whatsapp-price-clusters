@@ -6,7 +6,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.config import Settings, get_settings
 from app.db.base import get_db
@@ -16,18 +16,25 @@ from app.db.models import (
     ClusterHistory,
     ClusterMember,
     Conversation,
+    DeliveryRoute,
+    DeliveryStop,
     Location,
     Message,
     Order,
+    OrderItem,
     PriceCurrent,
     Product,
     Retailer,
     RetailerCluster,
     utcnow,
 )
+from app.services.routing import DeliveryRoutingService
 from app.services.transport import WhatsAppTransport, realtime_hub
 
 router = APIRouter(prefix="/api/console", tags=["agent-console"])
+
+ACTIVE_QUEUE_STATES = ("ORDER_APPROVAL", "HUMAN_HANDOVER", "PRICE_ALERT_SENT")
+WAITING_STATES = ("ORDER_APPROVAL", "HUMAN_HANDOVER")
 
 
 class AgentReplyRequest(BaseModel):
@@ -35,14 +42,20 @@ class AgentReplyRequest(BaseModel):
     body: str = Field(min_length=1, max_length=2000)
 
 
+class OrderDecisionRequest(BaseModel):
+    agent_id: int
+    approved: bool = True
+    note: str = ""
+
+
 @router.get("/agents")
 def list_agents(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
-    """List human sales agents with waiting chat count and owned cluster count."""
+    """List human sales agents with pending approvals/handovers and owned cluster count."""
     agents = db.scalars(select(Agent).order_by(Agent.id)).all()
     queue_counts = dict(
         db.execute(
             select(Conversation.agent_id, func.count(Conversation.id))
-            .where(Conversation.state == "HUMAN_HANDOVER", Conversation.agent_id.is_not(None))
+            .where(Conversation.state.in_(WAITING_STATES), Conversation.agent_id.is_not(None))
             .group_by(Conversation.agent_id)
         ).all()
     )
@@ -74,12 +87,12 @@ def get_agent_queue(
     include_all_active: bool = Query(default=False),
     db: Session = Depends(get_db),
 ) -> list[dict[str, Any]]:
-    """Return handover chats with live cluster prices, 24h trends, and latest order context."""
+    """Return pending order approvals, handovers, and alerts with live cluster prices & 24h trends."""
     stmt = select(Conversation).order_by(Conversation.updated_at.desc())
     if include_all_active:
-        stmt = stmt.where(Conversation.state.in_(["HUMAN_HANDOVER", "PRICE_ALERT_SENT"]))
+        stmt = stmt.where(Conversation.state.in_(ACTIVE_QUEUE_STATES))
     else:
-        stmt = stmt.where(Conversation.state == "HUMAN_HANDOVER")
+        stmt = stmt.where(Conversation.state.in_(WAITING_STATES))
     if agent_id is not None:
         stmt = stmt.where(Conversation.agent_id == agent_id)
 
@@ -120,24 +133,50 @@ def get_agent_queue(
             members_by_cluster[cm.cluster_id].append(
                 {
                     "sku_id": cm.sku_id,
+                    "location_id": cm.location_id,
                     "sku_name": products[cm.sku_id].name if cm.sku_id in products else str(cm.sku_id),
                     "district": locations[cm.location_id].district if cm.location_id in locations else "",
                     "price": prices.get((cm.sku_id, cm.location_id), 0.0),
                 }
             )
+        hist_rank = func.row_number().over(
+            partition_by=ClusterHistory.cluster_id,
+            order_by=(ClusterHistory.recorded_at.desc(), ClusterHistory.id.desc()),
+        ).label("rn")
+        ranked_hist = (
+            select(ClusterHistory.id.label("hid"), hist_rank)
+            .where(ClusterHistory.cluster_id.in_(cluster_ids))
+            .subquery()
+        )
         for ch_row in db.scalars(
             select(ClusterHistory)
-            .where(ClusterHistory.cluster_id.in_(cluster_ids))
-            .order_by(ClusterHistory.recorded_at.desc(), ClusterHistory.id.desc())
+            .join(ranked_hist, ClusterHistory.id == ranked_hist.c.hid)
+            .where(ranked_hist.c.rn <= 24)
+            .order_by(ClusterHistory.cluster_id, ClusterHistory.recorded_at.desc(), ClusterHistory.id.desc())
         ).all():
-            bucket = trend_by_cluster[ch_row.cluster_id]
-            if len(bucket) < 24:
-                bucket.append(ch_row)
+            trend_by_cluster[ch_row.cluster_id].append(ch_row)
 
     latest_order_by_retailer: dict[int, Order] = {}
-    for order in db.scalars(select(Order).where(Order.retailer_id.in_(retailer_ids)).order_by(Order.id.desc())).all():
+    for order in db.scalars(
+        select(Order)
+        .options(selectinload(Order.items).selectinload(OrderItem.product))
+        .where(Order.retailer_id.in_(retailer_ids))
+        .order_by(Order.id.desc())
+    ).all():
         if order.retailer_id not in latest_order_by_retailer:
             latest_order_by_retailer[order.retailer_id] = order
+
+    latest_order_ids = [o.id for o in latest_order_by_retailer.values()]
+    stop_by_order: dict[int, DeliveryStop] = {}
+    route_by_id: dict[int, DeliveryRoute] = {}
+    if latest_order_ids:
+        for st in db.scalars(select(DeliveryStop).where(DeliveryStop.order_id.in_(latest_order_ids))).all():
+            stop_by_order[st.order_id] = st
+        rt_ids = list({st.route_id for st in stop_by_order.values()})
+        if rt_ids:
+            route_by_id = {
+                rt.id: rt for rt in db.scalars(select(DeliveryRoute).where(DeliveryRoute.id.in_(rt_ids))).all()
+            }
 
     msg_rank = func.row_number().over(
         partition_by=Message.conversation_id,
@@ -187,12 +226,25 @@ def get_agent_queue(
         order_data = None
         if latest_order is not None:
             store = locations.get(latest_order.location_id)
+            stop = stop_by_order.get(latest_order.id)
+            rt = route_by_id.get(stop.route_id) if stop else None
             order_data = {
                 "id": latest_order.id,
                 "order_number": latest_order.order_number,
                 "total": float(latest_order.total),
                 "status": latest_order.status,
                 "hub_name": store.name if store else retailer.district,
+                "route_code": rt.route_code if rt else None,
+                "stop_sequence": stop.stop_sequence if stop else None,
+                "eta_window": stop.eta_window if stop else None,
+                "items": [
+                    {
+                        "sku_name": it.product.name if it.product else f"SKU {it.sku_id}",
+                        "qty": it.qty,
+                        "unit_price": float(it.unit_price),
+                    }
+                    for it in latest_order.items
+                ],
             }
 
         assigned_agent = agents.get(conv.agent_id) if conv.agent_id else None
@@ -231,6 +283,90 @@ def get_agent_queue(
     return queue_items
 
 
+@router.post("/orders/{order_id}/decision")
+def decide_order_approval(
+    order_id: int,
+    req: OrderDecisionRequest,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    """Approve or reject a pending retailer order and notify the retailer on WhatsApp."""
+    order = db.get(Order, order_id)
+    if order is None:
+        raise HTTPException(status_code=404, detail="Order not found")
+    retailer = db.get(Retailer, order.retailer_id)
+    agent = db.get(Agent, req.agent_id)
+    if retailer is None or agent is None:
+        raise HTTPException(status_code=404, detail="Retailer or agent not found")
+
+    order.status = "confirmed" if req.approved else "rejected"
+    now = utcnow()
+    total_str = f"{int(round(float(order.total))):,}"
+    note_suffix = f" ({req.note.strip()})" if req.note.strip() else ""
+    route_code = None
+    eta_window = None
+    stop_seq = None
+    if req.approved:
+        stop = DeliveryRoutingService().assign_order_to_route(db, order)
+        rt = db.get(DeliveryRoute, stop.route_id)
+        route_code = rt.route_code if rt else None
+        eta_window = stop.eta_window
+        stop_seq = stop.stop_sequence
+        vehicle = rt.vehicle_type if rt else "Gramik Van"
+        notice = (
+            f"Agent ({agent.name}): Order #{order.order_number} approve ho gaya! "
+            f"Total: Rs. {total_str}.\n"
+            f"Dispatch: {route_code} (Stop #{stop_seq} · {vehicle}) · ETA: {eta_window}.{note_suffix}"
+        )
+    else:
+        notice = (
+            f"Agent ({agent.name}): Order #{order.order_number} abhi approve nahi hua{note_suffix}. "
+            "Kripya rate ya quantity ke liye reply karein."
+        )
+
+    conv = db.scalar(select(Conversation).where(Conversation.retailer_id == retailer.id))
+    delivery = None
+    if conv is not None:
+        conv.state = "IDLE"
+        conv.handover_reason = None
+        conv.agent_id = agent.id
+        conv.updated_at = now
+        delivery = WhatsAppTransport(settings=settings).send_text(
+            db=db,
+            conversation=conv,
+            retailer=retailer,
+            body=notice,
+            direction="outbound_agent",
+            agent_id=agent.id,
+            metadata={"order_id": order.id, "order_status": order.status},
+            broadcast=False,
+        )
+
+    db.commit()
+    realtime_hub.broadcast_sync(
+        "agent_queue_update",
+        {
+            "conversation_id": conv.id if conv else None,
+            "retailer_id": retailer.id,
+            "phone": retailer.phone,
+            "order_id": order.id,
+            "order_status": order.status,
+        },
+    )
+    return {
+        "order_id": order.id,
+        "order_number": order.order_number,
+        "status": order.status,
+        "route_code": route_code,
+        "stop_sequence": stop_seq,
+        "eta_window": eta_window,
+        "body": notice,
+        "message_id": delivery.message_id if delivery else None,
+        "wa_message_id": delivery.wa_message_id if delivery else None,
+        "timestamp": delivery.message.timestamp.isoformat() if (delivery and delivery.message) else now.isoformat(),
+    }
+
+
 @router.post("/chats/{conversation_id}/reply")
 def send_agent_reply(
     conversation_id: int,
@@ -260,11 +396,17 @@ def send_agent_reply(
         direction="outbound_agent",
         agent_id=agent.id,
         metadata={"agent_name": agent.name},
+        broadcast=False,
     )
     db.commit()
     realtime_hub.broadcast_sync(
         "agent_queue_update",
-        {"conversation_id": conv.id, "retailer_id": retailer.id, "agent_id": agent.id},
+        {
+            "conversation_id": conv.id,
+            "retailer_id": retailer.id,
+            "phone": retailer.phone,
+            "agent_id": agent.id,
+        },
     )
     return {
         "status": "sent",
@@ -272,6 +414,7 @@ def send_agent_reply(
         "wa_message_id": delivery.wa_message_id,
         "channel": delivery.channel,
         "body": formatted,
+        "timestamp": delivery.message.timestamp.isoformat() if delivery.message else utcnow().isoformat(),
     }
 
 

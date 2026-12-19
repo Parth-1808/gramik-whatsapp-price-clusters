@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta, timezone
 from decimal import Decimal
 
@@ -38,6 +38,7 @@ class AlertDispatchSummary:
     alerts_sent: int
     skipped_cooldown: int
     skipped_duplicate: int
+    alerted_retailer_ids: list[int] = field(default_factory=list)
 
 
 def _fmt_price(val: float) -> str:
@@ -275,14 +276,14 @@ class AlertService:
             if retailer.language == "en":
                 alert_body = (
                     f"Rate update - {cluster.label}\n"
-                    f"{rep_prod.name}: Rs. {_fmt_price(old_px)} -> Rs. {_fmt_price(new_px)} ({diff_str})\n"
+                    f"{rep_prod.name}: Rs. {_fmt_price(old_px)} → Rs. {_fmt_price(new_px)} ({diff_str})\n"
                     f"Updated: {_fmt_ist_time(now)}\n"
                     f"1. Order now 2. Talk to agent"
                 )
             else:
                 alert_body = (
                     f"Rate update - {cluster.label}\n"
-                    f"{rep_prod.name}: Rs. {_fmt_price(old_px)} -> Rs. {_fmt_price(new_px)} ({diff_str})\n"
+                    f"{rep_prod.name}: Rs. {_fmt_price(old_px)} → Rs. {_fmt_price(new_px)} ({diff_str})\n"
                     f"Updated: {_fmt_ist_time(now)}\n"
                     f"1. Order karein 2. Agent se baat karein"
                 )
@@ -346,12 +347,16 @@ class AlertService:
 
         db.commit()
         alerts_sent = len(pending_logs)
+        alerted_retailer_ids = sorted({r_id for _, r_id, *_ in pending_logs})
         if alerts_sent > 0:
-            for _, _, _, _, _, conversation, retailer, msg in pending_logs:
-                transport.broadcast_message(conversation=conversation, retailer=retailer, msg=msg)
             realtime_hub.broadcast_sync(
                 "alerts_dispatched",
-                {"run_id": run_id, "alerts_sent": alerts_sent, "clusters_triggered": clusters_triggered},
+                {
+                    "run_id": run_id,
+                    "alerts_sent": alerts_sent,
+                    "clusters_triggered": clusters_triggered,
+                    "retailer_ids": alerted_retailer_ids,
+                },
             )
 
         return AlertDispatchSummary(
@@ -361,6 +366,7 @@ class AlertService:
             alerts_sent=alerts_sent,
             skipped_cooldown=skipped_cooldown,
             skipped_duplicate=skipped_duplicate,
+            alerted_retailer_ids=alerted_retailer_ids,
         )
 
     def _resolve_baseline_avg(

@@ -1,6 +1,6 @@
 ﻿-- ==============================================================================
 -- Gramik WhatsApp Price Clusters — Supabase PostgreSQL Initial Schema
--- Matches backend/app/db/models.py (17 tables: Annexure B + 24h trend + alert log)
+-- Matches backend/app/db/models.py (19 tables: Annexure B + 24h trend + alert log + delivery routing)
 -- ==============================================================================
 
 CREATE TABLE product (
@@ -213,6 +213,35 @@ CREATE TABLE order_item (
 );
 CREATE INDEX ix_order_item_order_id ON order_item (order_id);
 
+CREATE TABLE delivery_route (
+    id SERIAL PRIMARY KEY,
+    route_code VARCHAR(40) NOT NULL UNIQUE,
+    dark_store_id INTEGER NOT NULL REFERENCES location (id),
+    dispatch_slot VARCHAR(60) NOT NULL,
+    vehicle_type VARCHAR(40) NOT NULL,
+    driver_name VARCHAR(80) NOT NULL,
+    driver_phone VARCHAR(30) NOT NULL,
+    total_bags INTEGER NOT NULL DEFAULT 0,
+    total_weight_kg DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    total_distance_km DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    status VARCHAR(30) NOT NULL DEFAULT 'planned',
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL
+);
+CREATE INDEX ix_delivery_route_dark_store_id ON delivery_route (dark_store_id);
+
+CREATE TABLE delivery_stop (
+    id SERIAL PRIMARY KEY,
+    route_id INTEGER NOT NULL REFERENCES delivery_route (id) ON DELETE CASCADE,
+    order_id INTEGER NOT NULL UNIQUE REFERENCES "order" (id) ON DELETE CASCADE,
+    retailer_id INTEGER NOT NULL REFERENCES retailer (id) ON DELETE CASCADE,
+    stop_sequence INTEGER NOT NULL,
+    pin_code VARCHAR(12) NOT NULL DEFAULT '',
+    distance_from_prev_km DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    eta_window VARCHAR(60) NOT NULL,
+    status VARCHAR(30) NOT NULL DEFAULT 'pending'
+);
+CREATE INDEX ix_delivery_stop_route_id ON delivery_stop (route_id);
+
 -- Enable Row Level Security on every table (FastAPI connects via privileged Postgres role).
 ALTER TABLE product ENABLE ROW LEVEL SECURITY;
 ALTER TABLE location ENABLE ROW LEVEL SECURITY;
@@ -231,3 +260,5 @@ ALTER TABLE message ENABLE ROW LEVEL SECURITY;
 ALTER TABLE price_alert_log ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "order" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE order_item ENABLE ROW LEVEL SECURITY;
+ALTER TABLE delivery_route ENABLE ROW LEVEL SECURITY;
+ALTER TABLE delivery_stop ENABLE ROW LEVEL SECURITY;

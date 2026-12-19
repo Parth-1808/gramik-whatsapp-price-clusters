@@ -18,7 +18,7 @@ from sqlalchemy import func, select
 if TYPE_CHECKING:
     from apscheduler.schedulers.background import BackgroundScheduler
 
-from app.api import catalog, clusters, console, retailers, runs, webhook, ws
+from app.api import catalog, clusters, console, retailers, routes, runs, webhook, ws
 from app.config import Settings, get_settings
 from app.db.base import SessionLocal, check_db_health, init_db
 from app.db.models import Product
@@ -143,6 +143,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     app.include_router(catalog.router)
     app.include_router(clusters.router)
     app.include_router(console.router)
+    app.include_router(routes.router)
     app.include_router(runs.router)
     app.include_router(retailers.router)
     app.include_router(webhook.router)

@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.db.base import get_db
@@ -16,6 +16,7 @@ from app.db.models import (
     Location,
     PriceCurrent,
     Product,
+    Retailer,
     RetailerCluster,
 )
 from app.services.clustering import ClusteringService
@@ -72,12 +73,22 @@ def list_clusters(
     for rc in db.scalars(select(RetailerCluster).where(RetailerCluster.cluster_id.in_(cluster_ids))).all():
         retailer_counts[rc.cluster_id] += 1
 
-    # Compute 24h delta from oldest vs latest ClusterHistory point.
+    # Load only the latest 24 ClusterHistory points per active cluster via SQL window function.
+    hist_rank = func.row_number().over(
+        partition_by=ClusterHistory.cluster_id,
+        order_by=(ClusterHistory.recorded_at.desc(), ClusterHistory.id.desc()),
+    ).label("rn")
+    ranked_hist = (
+        select(ClusterHistory.id.label("hid"), hist_rank)
+        .where(ClusterHistory.cluster_id.in_(cluster_ids))
+        .subquery()
+    )
     hist_by_cluster: dict[int, list[ClusterHistory]] = defaultdict(list)
     for ch in db.scalars(
         select(ClusterHistory)
-        .where(ClusterHistory.cluster_id.in_(cluster_ids))
-        .order_by(ClusterHistory.recorded_at.asc(), ClusterHistory.id.asc())
+        .join(ranked_hist, ClusterHistory.id == ranked_hist.c.hid)
+        .where(ranked_hist.c.rn <= 24)
+        .order_by(ClusterHistory.cluster_id, ClusterHistory.recorded_at.asc(), ClusterHistory.id.asc())
     ).all():
         hist_by_cluster[ch.cluster_id].append(ch)
 
@@ -168,6 +179,35 @@ def get_cluster_trend(
             "recorded_at": row.recorded_at,
         }
         for row in reversed(rows)
+    ]
+
+
+@router.get("/{cluster_id}/retailers")
+def get_cluster_retailers(
+    cluster_id: int,
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    """Return real retailers subscribed to a cluster so ops can jump straight to their chat."""
+    cluster = db.get(Cluster, cluster_id)
+    if cluster is None:
+        raise HTTPException(status_code=404, detail="Cluster not found")
+    rows = db.scalars(
+        select(Retailer)
+        .join(RetailerCluster, RetailerCluster.retailer_id == Retailer.id)
+        .where(RetailerCluster.cluster_id == cluster_id)
+        .order_by(Retailer.district, Retailer.shop_name)
+    ).all()
+    return [
+        {
+            "id": r.id,
+            "phone": r.phone,
+            "shop_name": r.shop_name,
+            "owner_name": r.owner_name,
+            "district": r.district,
+            "pin_code": r.pin_code,
+            "language": r.language,
+        }
+        for r in rows
     ]
 
 

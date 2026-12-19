@@ -30,6 +30,7 @@ def _make_client(db_session: Session) -> TestClient:
         app_env="test",
         auto_start_scheduler=False,
         whatsapp_mode="simulator",
+        sarvam_api_key="",
     )
     app = create_app(custom_settings=test_settings)
     app.dependency_overrides[get_db] = lambda: db_session
@@ -85,16 +86,48 @@ def test_annexure_a1_onboarding_rate_and_a2_order(db_session: Session) -> None:
         r8 = client.post("/api/simulator/whatsapp", json={"phone": new_phone, "body": "1"})
         replies = r8.json()["replies"]
         assert len(replies) == 1
-        assert "place ho gaya. Status ke liye 'status' likhein." in replies[0]["body"]
+        assert "place ho gaya" in replies[0]["body"]
+        assert "approval pending" in replies[0]["body"].lower()
 
         order = db_session.scalar(select(Order).where(Order.retailer_id == retailer.id))
         assert order is not None
+        assert order.status == "pending_approval"
         assert Decimal(str(order.total)) == Decimal(f"{live_price * 20:.2f}")
 
         r9 = client.post("/api/simulator/whatsapp", json={"phone": new_phone, "body": "status"})
         status_body = r9.json()["replies"][0]["body"]
         assert order.order_number in status_body
-        assert "CONFIRMED" in status_body
+        assert "PENDING APPROVAL" in status_body
+
+        # Agent approves order from Agent Desk -> confirmed + WhatsApp notified!
+        queue = client.get("/api/console/queue", params={"include_all_active": True}).json()
+        approval_item = next(q for q in queue if q["retailer"]["id"] == retailer.id)
+        assert approval_item["state"] == "ORDER_APPROVAL"
+        assert approval_item["latest_order"]["status"] == "pending_approval"
+        dec = client.post(
+            f"/api/console/orders/{order.id}/decision",
+            json={"agent_id": approval_item["assigned_agent_id"], "approved": True},
+        )
+        assert dec.status_code == 200
+        assert dec.json()["status"] == "confirmed"
+        assert dec.json()["route_code"].startswith("RT-BBK-")
+        assert "approve ho gaya" in dec.json()["body"]
+        assert "Dispatch:" in dec.json()["body"]
+        db_session.refresh(order)
+        assert order.status == "confirmed"
+
+        # Verify dark-store route created & status cascade works end-to-end
+        routes = client.get("/api/routes").json()
+        assert len(routes) == 1
+        assert routes[0]["total_bags"] == 20
+        assert routes[0]["total_weight_kg"] == 1000.0
+        disp = client.post(f"/api/routes/{routes[0]['id']}/status", json={"status": "in_transit"})
+        assert disp.status_code == 200
+        db_session.refresh(order)
+        assert order.status == "dispatched"
+
+        r_status_after = client.post("/api/simulator/whatsapp", json={"phone": new_phone, "body": "status"})
+        assert routes[0]["route_code"] in r_status_after.json()["replies"][0]["body"]
 
 
 def test_edit_cancel_devanagari_and_fuzzy_hinglish_nlu(db_session: Session) -> None:

@@ -76,27 +76,17 @@ def trigger_price_run(
                 candidate_cluster_ids=cluster_summary.changed_cluster_ids or None,
                 ignore_cooldown=req.ignore_alert_cooldown,
             )
-            realtime_hub.broadcast_sync(
-                "cluster_updated",
-                {
-                    "run_id": result.run_id,
-                    "active_clusters": cluster_summary.active_clusters,
-                    "created": cluster_summary.created_count,
-                    "removed": cluster_summary.removed_count,
-                    "range_changed": cluster_summary.range_changed_count,
-                    "member_moved": cluster_summary.member_moved_count,
-                },
-            )
 
-    realtime_hub.broadcast_sync(
-        "price_run_completed",
-        {
-            "run_id": result.run_id,
-            "rows_in": result.rows_in,
-            "rows_changed": result.rows_changed,
-            "duplicate_skipped": result.duplicate_skipped,
-        },
-    )
+    if not result.duplicate_skipped:
+        realtime_hub.broadcast_sync(
+            "price_run_completed",
+            {
+                "run_id": result.run_id,
+                "rows_in": result.rows_in,
+                "rows_changed": result.rows_changed,
+                "alerts_sent": alert_summary.alerts_sent if alert_summary else 0,
+            },
+        )
     return {
         "run_id": result.run_id,
         "source": result.source,
@@ -121,6 +111,7 @@ def trigger_price_run(
                 "clusters_triggered": alert_summary.clusters_triggered,
                 "alerts_sent": alert_summary.alerts_sent,
                 "skipped_cooldown": alert_summary.skipped_cooldown,
+                "alerted_retailer_ids": list(alert_summary.alerted_retailer_ids),
             }
             if alert_summary
             else None

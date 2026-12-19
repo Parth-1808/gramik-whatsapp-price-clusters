@@ -303,3 +303,47 @@ class OrderItem(Base):
 
     order: Mapped["Order"] = relationship(back_populates="items")
     product: Mapped["Product"] = relationship()
+
+
+class DeliveryRoute(Base):
+    """Dark-store batched dispatch route across UP districts (triggered on order approval)."""
+
+    __tablename__ = "delivery_route"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    route_code: Mapped[str] = mapped_column(String(40), unique=True, nullable=False, index=True)
+    dark_store_id: Mapped[int] = mapped_column(ForeignKey("location.id"), nullable=False, index=True)
+    dispatch_slot: Mapped[str] = mapped_column(String(60), nullable=False)
+    vehicle_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    driver_name: Mapped[str] = mapped_column(String(80), nullable=False)
+    driver_phone: Mapped[str] = mapped_column(String(30), nullable=False)
+    total_bags: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_weight_kg: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    total_distance_km: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    status: Mapped[str] = mapped_column(String(30), nullable=False, default="planned")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    dark_store: Mapped["Location"] = relationship()
+    stops: Mapped[list["DeliveryStop"]] = relationship(
+        back_populates="route", cascade="all, delete-orphan", order_by="DeliveryStop.stop_sequence"
+    )
+
+
+class DeliveryStop(Base):
+    """Ordered retailer stop along a dark-store dispatch route."""
+
+    __tablename__ = "delivery_stop"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    route_id: Mapped[int] = mapped_column(ForeignKey("delivery_route.id", ondelete="CASCADE"), nullable=False, index=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("order.id", ondelete="CASCADE"), unique=True, nullable=False)
+    retailer_id: Mapped[int] = mapped_column(ForeignKey("retailer.id", ondelete="CASCADE"), nullable=False)
+    stop_sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    pin_code: Mapped[str] = mapped_column(String(12), nullable=False, default="")
+    distance_from_prev_km: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    eta_window: Mapped[str] = mapped_column(String(60), nullable=False)
+    status: Mapped[str] = mapped_column(String(30), nullable=False, default="pending")
+
+    route: Mapped["DeliveryRoute"] = relationship(back_populates="stops")
+    order: Mapped["Order"] = relationship()
+    retailer: Mapped["Retailer"] = relationship()

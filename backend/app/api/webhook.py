@@ -45,6 +45,9 @@ def process_whatsapp_payload(
     processed = 0
     duplicates_skipped = 0
     outbound_replies: list[dict[str, Any]] = []
+    inbound_records: list[dict[str, Any]] = []
+    last_retailer: dict[str, Any] | None = None
+    last_state: str | None = None
 
     for entry in payload.entry:
         for change in entry.changes:
@@ -77,21 +80,21 @@ def process_whatsapp_payload(
                 db.add(inbound_msg)
                 db.flush()
 
-                realtime_hub.broadcast_sync(
-                    "whatsapp_message",
-                    {
-                        "id": inbound_msg.id,
-                        "conversation_id": conversation.id,
-                        "retailer_id": retailer.id,
-                        "phone": retailer.phone,
-                        "direction": "inbound",
-                        "msg_type": msg_type,
-                        "body": body_text,
-                        "state": conversation.state,
-                        "wa_message_id": inbound.id,
-                        "timestamp": inbound_msg.timestamp.isoformat(),
-                    },
-                )
+                inbound_record = {
+                    "id": inbound_msg.id,
+                    "conversation_id": conversation.id,
+                    "retailer_id": retailer.id,
+                    "agent_id": inbound_msg.agent_id,
+                    "phone": retailer.phone,
+                    "direction": "inbound",
+                    "msg_type": msg_type,
+                    "body": body_text,
+                    "state": conversation.state,
+                    "wa_message_id": inbound.id,
+                    "metadata_json": msg_meta,
+                    "timestamp": inbound_msg.timestamp.isoformat(),
+                }
+                inbound_records.append(inbound_record)
 
                 outbound_replies.extend(
                     bot_engine.handle_inbound(
@@ -102,13 +105,38 @@ def process_whatsapp_payload(
                         transport=transport,
                     )
                 )
+                last_state = conversation.state
+                last_retailer = {
+                    "id": retailer.id,
+                    "phone": retailer.phone,
+                    "shop_name": retailer.shop_name,
+                    "owner_name": retailer.owner_name,
+                    "pin_code": retailer.pin_code,
+                    "district": retailer.district,
+                    "language": retailer.language,
+                    "onboarded": retailer.onboarded,
+                    "preferred_skus": list(retailer.preferred_skus or []),
+                }
                 processed += 1
 
     db.commit()
+    if inbound_records:
+        # Emit one scoped event after commit so connected consoles refresh cleanly without storms.
+        realtime_hub.broadcast_sync(
+            "chat_updated",
+            {
+                "retailer_id": last_retailer["id"] if last_retailer else None,
+                "phone": last_retailer["phone"] if last_retailer else None,
+                "state": last_state,
+            },
+        )
     return {
         "status": "ok",
         "processed": processed,
         "duplicates_skipped": duplicates_skipped,
+        "conversation_state": last_state,
+        "retailer": last_retailer,
+        "inbound_message": inbound_records[-1] if inbound_records else None,
         "replies": outbound_replies,
     }
 

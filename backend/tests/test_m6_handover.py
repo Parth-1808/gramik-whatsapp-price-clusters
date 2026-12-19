@@ -11,11 +11,12 @@ from app.main import create_app
 from scripts.seed_data import seed_all
 
 
-def _make_client(db_session: Session) -> TestClient:
+def _make_client(db_session: Session, sarvam_key: str = "") -> TestClient:
     test_settings = Settings(
         app_env="test",
         auto_start_scheduler=False,
         whatsapp_mode="simulator",
+        sarvam_api_key=sarvam_key,
     )
     app = create_app(custom_settings=test_settings)
     app.dependency_overrides[get_db] = lambda: db_session
@@ -88,3 +89,52 @@ def test_m6_bot_fallback_and_price_alert_reply_escalate(db_session: Session) -> 
 
         esc = client.post("/api/simulator/whatsapp", json={"phone": r2.phone, "body": "2"})
         assert "se jod rahe hain" in esc.json()["replies"][0]["body"] or "connecting you" in esc.json()["replies"][0]["body"].lower()
+
+
+def test_bot_stays_automated_in_handover_and_uses_sarvam_ai(db_session: Session, monkeypatch) -> None:
+    """Verify Sarvam AI handles '40 kg' pack clarification and bot answers rates even during HUMAN_HANDOVER."""
+    seed_all(db_session)
+    retailer = db_session.scalar(select(Retailer).where(Retailer.district == "Barabanki").order_by(Retailer.id))
+    assert retailer is not None
+
+    class FakeResp:
+        status_code = 200
+        text = ""
+
+        def json(self) -> dict:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"intent":"GENERAL_REPLY","sku_id":1,"qty":null,"reply":"DAP 50kg bag mein aata hai. Kitne bag chahiye?"}'
+                        }
+                    }
+                ]
+            }
+
+    class FakeClient:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args) -> None:
+            return None
+
+        def post(self, url: str, **_kwargs):
+            assert url == "https://api.sarvam.ai/v2/chat/completions"
+            return FakeResp()
+
+    monkeypatch.setattr("app.services.nlu.httpx.Client", FakeClient)
+
+    with _make_client(db_session, sarvam_key="test_sarvam_key") as client:
+        # Escalate to human first, then send rate query + "40 kg"
+        client.post("/api/simulator/whatsapp", json={"phone": retailer.phone, "body": "agent"})
+        r_rate = client.post("/api/simulator/whatsapp", json={"phone": retailer.phone, "body": "DAP ka rate"})
+        assert "IFFCO DAP 50kg" in r_rate.json()["replies"][0]["body"]
+
+        r_wt = client.post("/api/simulator/whatsapp", json={"phone": retailer.phone, "body": "40 kg"})
+        wt_reply = r_wt.json()["replies"][0]
+        assert "50kg bag" in wt_reply["body"]
+        assert wt_reply["metadata"]["source"] == "sarvam_ai"

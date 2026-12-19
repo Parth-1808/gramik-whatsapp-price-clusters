@@ -45,6 +45,10 @@ class Settings(BaseSettings):
     alert_threshold_pct: float = Field(default=2.0, ge=0.1, le=50.0)
     alert_cooldown_minutes: int = Field(default=30, ge=0)
 
+    # Optional Sarvam AI (Hindi/Hinglish smart automation fallback)
+    sarvam_api_key: str = ""
+    sarvam_chat_model: str = "deepseekv4.1-flash-1214"
+
     @field_validator("database_url", mode="before")
     @classmethod
     def normalize_database_url(cls, value: str) -> str:

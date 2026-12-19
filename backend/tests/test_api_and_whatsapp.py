@@ -26,6 +26,7 @@ def api_client(db_session: Session) -> Generator[tuple[TestClient, Settings], No
         whatsapp_mode="simulator",
         whatsapp_verify_token="test_verify_token",
         whatsapp_app_secret="test_app_secret_123",
+        sarvam_api_key="",
     )
     app = create_app(custom_settings=test_settings)
 
@@ -264,7 +265,7 @@ def test_alert_explicit_order_and_handover_reminder(db_session: Session) -> None
     db_session.add(Conversation(retailer_id=retailer.id, state="PRICE_ALERT_SENT", context_json={}))
     db_session.commit()
 
-    test_settings = Settings(app_env="test", auto_start_scheduler=False)
+    test_settings = Settings(app_env="test", auto_start_scheduler=False, sarvam_api_key="")
     app = create_app(custom_settings=test_settings)
     app.dependency_overrides[get_db] = lambda: db_session
     app.dependency_overrides[get_settings] = lambda: test_settings

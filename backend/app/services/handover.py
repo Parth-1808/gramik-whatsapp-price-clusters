@@ -75,16 +75,15 @@ class HandoverService:
                 agent_id=assigned_agent.id,
                 metadata={"handover": True, "reason": reason},
             )
-
-        realtime_hub.broadcast_sync(
-            "agent_queue_update",
-            {
-                "conversation_id": conversation.id,
-                "retailer_id": retailer.id,
-                "assigned_agent_id": assigned_agent.id,
-                "reason": reason,
-            },
-        )
+            realtime_hub.broadcast_sync(
+                "agent_queue_update",
+                {
+                    "conversation_id": conversation.id,
+                    "retailer_id": retailer.id,
+                    "assigned_agent_id": assigned_agent.id,
+                    "reason": reason,
+                },
+            )
         return HandoverResult(
             conversation_id=conversation.id,
             assigned_agent_id=assigned_agent.id,

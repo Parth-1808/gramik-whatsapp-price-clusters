@@ -13,7 +13,7 @@ class Base(DeclarativeBase):
     """Base SQLAlchemy 2.0 ORM class for all Gramik models."""
 
 
-def _build_engine(database_url: str, is_supabase_pooler: bool) -> Engine:
+def _build_engine(database_url: str, is_supabase_pooler: bool, is_serverless: bool = False) -> Engine:
     """Create a SQLAlchemy engine tuned for Supabase Postgres or local SQLite."""
     if database_url.startswith("sqlite"):
         engine = create_engine(
@@ -42,10 +42,16 @@ def _build_engine(database_url: str, is_supabase_pooler: bool) -> Engine:
         connect_args["sslmode"] = "require"
 
     if is_supabase_pooler:
-        # Supavisor transaction mode (port 6543) does not support server-side prepared statements
-        # across pooled backend connections; disable prepare threshold and let Supabase pool.
+        # Supavisor transaction mode (port 6543) does not support server-side prepared statements.
         connect_args["prepare_threshold"] = None
-        engine_kwargs["poolclass"] = NullPool
+        if is_serverless:
+            # Serverless functions spin up ephemerally — let Supavisor pool across invocations.
+            engine_kwargs["poolclass"] = NullPool
+        else:
+            # Persistent local/container servers should reuse warm TLS connections (saves ~1.2s/req).
+            engine_kwargs["pool_size"] = 5
+            engine_kwargs["max_overflow"] = 10
+            engine_kwargs["pool_recycle"] = 300
     else:
         engine_kwargs["pool_size"] = 10
         engine_kwargs["max_overflow"] = 20
@@ -57,7 +63,7 @@ def _build_engine(database_url: str, is_supabase_pooler: bool) -> Engine:
 
 
 settings = get_settings()
-engine = _build_engine(settings.database_url, settings.is_supabase_pooler)
+engine = _build_engine(settings.database_url, settings.is_supabase_pooler, settings.is_serverless)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
 
 
