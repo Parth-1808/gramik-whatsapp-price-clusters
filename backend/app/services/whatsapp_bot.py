@@ -267,15 +267,20 @@ class WhatsAppBotEngine:
             return [BotMessageResult(body=self._format_order_status(db, retailer, hi))]
 
         if nlu.intent == "REQUEST_AGENT":
-            self.handover_service.escalate(
+            res = self.handover_service.escalate(
                 db=db,
                 retailer=retailer,
                 conversation=conversation,
                 reason="retailer_requested_agent",
                 transport=transport,
-                send_notice=True,
+                send_notice=False,
             )
-            return []
+            return [
+                BotMessageResult(
+                    body=res.bot_notice,
+                    metadata={"handover": True, "is_load_balanced": res.is_load_balanced},
+                )
+            ]
 
         if nlu.intent == "UTR_SUBMITTED" and nlu.utr_number:
             return self._handle_utr_submission(db, retailer, conversation, nlu.utr_number, hi)
@@ -320,15 +325,20 @@ class WhatsAppBotEngine:
             }:
                 if nlu.intent == "RATE_QUERY" and nlu.sku_id:
                     return self._reply_with_rate(db, retailer, conversation, nlu.sku_id, products, locations, ctx, hi)
-                self.handover_service.escalate(
+                res = self.handover_service.escalate(
                     db=db,
                     retailer=retailer,
                     conversation=conversation,
                     reason="replied_to_price_alert",
                     transport=transport,
-                    send_notice=True,
+                    send_notice=False,
                 )
-                return []
+                return [
+                    BotMessageResult(
+                        body=res.bot_notice,
+                        metadata={"handover": True, "is_load_balanced": res.is_load_balanced},
+                    )
+                ]
 
         if state == "VIEWING_RATE" and nlu.intent == "SELECT_OPTION":
             if nlu.option_number == 1:
@@ -336,15 +346,20 @@ class WhatsAppBotEngine:
             if nlu.option_number == 2:
                 return [self._catalog_menu_reply(products, hi, ctx, conversation)]
             if nlu.option_number == 3:
-                self.handover_service.escalate(
+                res = self.handover_service.escalate(
                     db=db,
                     retailer=retailer,
                     conversation=conversation,
                     reason="rate_menu_option_3",
                     transport=transport,
-                    send_notice=True,
+                    send_notice=False,
                 )
-                return []
+                return [
+                    BotMessageResult(
+                        body=res.bot_notice,
+                        metadata={"handover": True, "is_load_balanced": res.is_load_balanced},
+                    )
+                ]
 
         if state == "CATALOG_MENU" and nlu.intent == "SELECT_OPTION" and nlu.option_number:
             menu_sku_ids = list(ctx.get("menu_sku_ids") or [])
@@ -401,7 +416,6 @@ class WhatsAppBotEngine:
             ctx["active_sku_id"] = nlu.sku_id
             ctx["active_location_id"] = loc.id
             self._attach_cluster_to_ctx(db, nlu.sku_id, loc.id, ctx)
-            conversation.context_json = ctx
             if nlu.qty:
                 return self._create_cart_with_price_lock(db, retailer, conversation, ctx, nlu.qty, products, hi)
             return self._start_order_qty_flow(db, retailer, conversation, ctx, hi)
@@ -415,15 +429,20 @@ class WhatsAppBotEngine:
         if nlu.intent == "SELECT_OPTION" and nlu.option_number in {2, 3} and state == "IDLE":
             if nlu.option_number == 2:
                 return [self._catalog_menu_reply(products, hi, ctx, conversation)]
-            self.handover_service.escalate(
+            res = self.handover_service.escalate(
                 db=db,
                 retailer=retailer,
                 conversation=conversation,
                 reason="idle_option_3",
                 transport=transport,
-                send_notice=True,
+                send_notice=False,
             )
-            return []
+            return [
+                BotMessageResult(
+                    body=res.bot_notice,
+                    metadata={"handover": True, "is_load_balanced": res.is_load_balanced},
+                )
+            ]
 
         if nlu.intent == "GREETING":
             ctx["unknown_count"] = 0
@@ -459,15 +478,20 @@ class WhatsAppBotEngine:
         if unknown_count >= 2:
             ctx["unknown_count"] = 0
             conversation.context_json = ctx
-            self.handover_service.escalate(
+            res = self.handover_service.escalate(
                 db=db,
                 retailer=retailer,
                 conversation=conversation,
                 reason="bot_unable_to_answer",
                 transport=transport,
-                send_notice=True,
+                send_notice=False,
             )
-            return []
+            return [
+                BotMessageResult(
+                    body=res.bot_notice,
+                    metadata={"handover": True, "is_load_balanced": res.is_load_balanced},
+                )
+            ]
 
         if hi:
             return [
@@ -586,7 +610,7 @@ class WhatsAppBotEngine:
         ctx["active_location_id"] = loc_id
         ctx["pending_qty"] = qty
         ctx["price_lock_id"] = lock.id
-        conversation.context_json = ctx
+        conversation.context_json = dict(ctx)
         conversation.state = "ORDER_CONFIRM"
         conversation.updated_at = utcnow()
 

@@ -8,10 +8,12 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import catalog, clusters, retailers, runs, webhook, ws
+from app.api import catalog, clusters, console, retailers, routes, runs, webhook, ws
 from app.config import Settings, get_settings
 from app.db.base import SessionLocal, check_db_health, init_db
+from app.db.models import Product
 from app.db.supabase_client import get_supabase_client
+from sqlalchemy import func, select
 from app.services.alerts import AlertService
 from app.services.clustering import ClusteringService
 from app.services.price_feed import PriceFeedService, compute_hourly_slot_key
@@ -105,6 +107,12 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     async def app_lifespan(_app: FastAPI):
         if cfg.app_env != "test":
             init_db()
+            with SessionLocal() as db:
+                if (db.scalar(select(func.count(Product.id))) or 0) == 0:
+                    from scripts.seed_data import seed_all
+
+                    summary = seed_all(db)
+                    logger.info("Auto-seeded empty database on startup: %s", summary)
         realtime_hub.bind_loop(asyncio.get_running_loop())
 
         scheduler: BackgroundScheduler | None = None
@@ -171,6 +179,8 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
 
     app.include_router(catalog.router)
     app.include_router(clusters.router)
+    app.include_router(console.router)
+    app.include_router(routes.router)
     app.include_router(runs.router)
     app.include_router(retailers.router)
     app.include_router(webhook.router)

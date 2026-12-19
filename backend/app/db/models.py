@@ -15,6 +15,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
+from sqlalchemy.ext.mutable import MutableDict, MutableList
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -206,7 +207,7 @@ class Retailer(Base):
     pin_code: Mapped[str] = mapped_column(String(12), nullable=False, default="")
     district: Mapped[str] = mapped_column(String(80), nullable=False, default="", index=True)
     language: Mapped[str] = mapped_column(String(10), nullable=False, default="hi")
-    preferred_skus: Mapped[list[int]] = mapped_column(JSON, nullable=False, default=list)
+    preferred_skus: Mapped[list[int]] = mapped_column(MutableList.as_mutable(JSON), nullable=False, default=list)
     onboarded: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     lat: Mapped[float | None] = mapped_column(Float, nullable=True)
     lng: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -236,7 +237,7 @@ class Conversation(Base):
     state: Mapped[str] = mapped_column(String(40), nullable=False, default="NEW", index=True)
     handover_reason: Mapped[str | None] = mapped_column(String(160), nullable=True)
     is_load_balanced: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    context_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    context_json: Mapped[dict[str, Any]] = mapped_column(MutableDict.as_mutable(JSON), nullable=False, default=dict)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
     retailer: Mapped["Retailer"] = relationship()
