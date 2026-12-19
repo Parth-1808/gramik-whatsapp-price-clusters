@@ -4,6 +4,35 @@ version = "0.1.0"
 description = "WhatsApp Price Clusters for B2B Agri-Input Trading (Gramik Round 2 Assignment)"
 readme = "../README.md"
 requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0,<1.0.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.7.0",
+    "python-dotenv>=1.0.1",
+    "python-multipart>=0.0.18",
+    "httpx>=0.28.0",
+    "structlog>=24.4.0",
+    "SQLAlchemy>=2.0.36",
+    "alembic>=1.14.0",
+    "psycopg[binary]>=3.2.0",
+    "supabase>=2.11.0",
+    "numpy>=2.1.0",
+    "scipy>=1.14.0",
+    "scikit-learn>=1.6.0",
+    "rapidfuzz>=3.10.0",
+    "APScheduler>=3.10.4",
+    "qrcode>=8.0",
+    "pillow>=10.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[tool.vercel]
+entrypoint = "app/main.py"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

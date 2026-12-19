@@ -2,11 +2,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import TYPE_CHECKING
 
-from apscheduler.schedulers.background import BackgroundScheduler
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+if str(BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(BACKEND_ROOT))
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+
+if TYPE_CHECKING:
+    from apscheduler.schedulers.background import BackgroundScheduler
 
 from app.api import catalog, clusters, console, retailers, routes, runs, webhook, ws
 from app.config import Settings, get_settings
@@ -106,7 +115,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def app_lifespan(_app: FastAPI):
-        if cfg.app_env != "test":
+        if cfg.app_env != "test" and not cfg.is_serverless:
             init_db()
             with SessionLocal() as db:
                 if (db.scalar(select(func.count(Product.id))) or 0) == 0:
@@ -118,6 +127,8 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
 
         scheduler: BackgroundScheduler | None = None
         if cfg.auto_start_scheduler and cfg.app_env != "test" and not cfg.is_serverless:
+            from apscheduler.schedulers.background import BackgroundScheduler
+
             scheduler = BackgroundScheduler()
             scheduler.add_job(
                 _scheduled_price_feed_job,

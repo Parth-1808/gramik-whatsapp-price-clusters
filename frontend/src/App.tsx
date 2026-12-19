@@ -110,14 +110,24 @@ export default function App() {
     const wsUrl = `${protocol}://${window.location.host}/ws/live`;
     let socket: WebSocket | null = null;
     let closed = false;
+    let everOpened = false;
+    let consecutiveFailures = 0;
 
     const connect = () => {
       if (closed) return;
       socket = new WebSocket(wsUrl);
-      socket.onopen = () => setWsConnected(true);
+      socket.onopen = () => {
+        everOpened = true;
+        consecutiveFailures = 0;
+        setWsConnected(true);
+      };
       socket.onclose = () => {
         setWsConnected(false);
-        if (!closed) setTimeout(connect, 2500);
+        consecutiveFailures += 1;
+        if (closed) return;
+        // Stop retrying WS on serverless hosts (e.g. Vercel) after 2 immediate handshake failures; HTTP polling + Supabase Realtime keep updates live.
+        if (!everOpened && consecutiveFailures >= 2) return;
+        setTimeout(connect, everOpened ? 2500 : 4000);
       };
       socket.onmessage = (evt) => {
         try {
