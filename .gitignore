@@ -16,6 +16,8 @@ venv/
 .ruff_cache/
 .mypy_cache/
 *.db
+*.db-shm
+*.db-wal
 *.sqlite
 *.sqlite3
 

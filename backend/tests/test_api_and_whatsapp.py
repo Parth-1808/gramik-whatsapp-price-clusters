@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+from collections.abc import Generator
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session
+
+from app.config import Settings, get_settings
+from app.db.base import get_db
+from app.db.models import Message, Retailer
+from app.main import create_app
+from scripts.seed_data import seed_all
+
+
+@pytest.fixture()
+def api_client(db_session: Session) -> Generator[tuple[TestClient, Settings], None, None]:
+    """Provide FastAPI TestClient wired to isolated SQLite test DB and test Settings."""
+    test_settings = Settings(
+        app_env="test",
+        auto_start_scheduler=False,
+        whatsapp_mode="simulator",
+        whatsapp_verify_token="test_verify_token",
+        whatsapp_app_secret="test_app_secret_123",
+    )
+    app = create_app(custom_settings=test_settings)
+
+    def _override_db() -> Generator[Session, None, None]:
+        yield db_session
+
+    app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[get_settings] = lambda: test_settings
+
+    # Also patch webhook module's Depends(get_settings) via dependency_overrides.
+    with TestClient(app) as client:
+        yield client, test_settings
+
+    app.dependency_overrides.clear()
+
+
+def test_whatsapp_webhook_verification_challenge(api_client: tuple[TestClient, Settings]) -> None:
+    """GET /webhook/whatsapp validates hub.verify_token and echoes hub.challenge."""
+    client, _ = api_client
+
+    ok_resp = client.get(
+        "/webhook/whatsapp",
+        params={
+            "hub.mode": "subscribe",
+            "hub.verify_token": "test_verify_token",
+            "hub.challenge": "987654321",
+        },
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.text == "987654321"
+
+    bad_resp = client.get(
+        "/webhook/whatsapp",
+        params={
+            "hub.mode": "subscribe",
+            "hub.verify_token": "wrong_token",
+            "hub.challenge": "987654321",
+        },
+    )
+    assert bad_resp.status_code == 403
+
+
+def test_whatsapp_webhook_hmac_and_idempotency(
+    api_client: tuple[TestClient, Settings],
+    db_session: Session,
+) -> None:
+    """POST /webhook/whatsapp verifies X-Hub-Signature-256 and deduplicates wa_message_id."""
+    client, test_settings = api_client
+    payload = {
+        "object": "whatsapp_business_account",
+        "entry": [
+            {
+                "id": "waba-1",
+                "changes": [
+                    {
+                        "field": "messages",
+                        "value": {
+                            "messaging_product": "whatsapp",
+                            "contacts": [{"profile": {"name": "Ramesh Sharma"}, "wa_id": "919795009999"}],
+                            "messages": [
+                                {
+                                    "from": "919795009999",
+                                    "id": "wamid.unique.001",
+                                    "timestamp": "1766100000",
+                                    "type": "text",
+                                    "text": {"body": "Namaste"},
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    raw_bytes = json.dumps(payload).encode("utf-8")
+
+    # Missing or invalid HMAC signature must be rejected when app_secret is set.
+    bad_sig_resp = client.post(
+        "/webhook/whatsapp",
+        content=raw_bytes,
+        headers={"Content-Type": "application/json", "X-Hub-Signature-256": "sha256=deadbeef"},
+    )
+    assert bad_sig_resp.status_code == 401
+
+    valid_sig = "sha256=" + hmac.new(
+        test_settings.whatsapp_app_secret.encode("utf-8"),
+        raw_bytes,
+        hashlib.sha256,
+    ).hexdigest()
+
+    first_resp = client.post(
+        "/webhook/whatsapp",
+        content=raw_bytes,
+        headers={"Content-Type": "application/json", "X-Hub-Signature-256": valid_sig},
+    )
+    assert first_resp.status_code == 200
+    body1 = first_resp.json()
+    assert body1["processed"] == 1
+    assert body1["duplicates_skipped"] == 0
+    assert "Language chunein" in body1["replies"][0]["body"]
+
+    # Duplicate Meta delivery with same wa_message_id must be skipped idempotently.
+    second_resp = client.post(
+        "/webhook/whatsapp",
+        content=raw_bytes,
+        headers={"Content-Type": "application/json", "X-Hub-Signature-256": valid_sig},
+    )
+    assert second_resp.status_code == 200
+    body2 = second_resp.json()
+    assert body2["processed"] == 0
+    assert body2["duplicates_skipped"] == 1
+
+
+def test_simulator_and_rest_apis_end_to_end(
+    api_client: tuple[TestClient, Settings],
+    db_session: Session,
+) -> None:
+    """Verify catalog, price runs, retailers, and simulator WhatsApp endpoints work together."""
+    seed_all(db_session)
+    client, _ = api_client
+
+    assert client.get("/api/whatsapp/config").status_code == 200
+    locs = client.get("/api/catalog/locations").json()
+    assert len(locs) == 4
+
+    prices = client.get("/api/catalog/prices/current", params={"district": "Barabanki"}).json()
+    assert len(prices) == 28
+
+    run_resp = client.post("/api/runs/trigger", json={"shock_district": "Lucknow", "shock_pct": 3.5})
+    assert run_resp.status_code == 200
+    assert run_resp.json()["rows_in"] == 112
+
+    runs_list = client.get("/api/runs").json()
+    assert len(runs_list) == 25
+
+    retailers = client.get("/api/retailers", params={"search": "Sharma"}).json()
+    assert len(retailers) >= 1
+    retailer_id = retailers[0]["id"]
+    phone = retailers[0]["phone"]
+
+    sim_resp = client.post(
+        "/api/simulator/whatsapp",
+        json={"phone": phone, "body": "DAP ka rate", "msg_type": "text"},
+    )
+    assert sim_resp.status_code == 200
+    assert sim_resp.json()["processed"] == 1
+
+    msgs = client.get(f"/api/retailers/{retailer_id}/messages").json()
+    assert len(msgs) == 2
+    assert msgs[0]["direction"] == "inbound"
+    assert msgs[1]["direction"] == "outbound_bot"
