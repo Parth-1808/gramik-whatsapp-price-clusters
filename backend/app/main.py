@@ -8,10 +8,11 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import catalog, retailers, runs, webhook, ws
+from app.api import catalog, clusters, retailers, runs, webhook, ws
 from app.config import Settings, get_settings
 from app.db.base import SessionLocal, check_db_health, init_db
 from app.db.supabase_client import get_supabase_client
+from app.services.clustering import ClusteringService
 from app.services.price_feed import PriceFeedService, compute_hourly_slot_key
 from app.services.transport import realtime_hub
 
@@ -20,7 +21,7 @@ settings = get_settings()
 
 
 def _scheduled_price_feed_job() -> None:
-    """Periodic M1 price feed job invoked by APScheduler."""
+    """Periodic M1 price feed reconciliation + full M2/M3 clustering."""
     try:
         with SessionLocal() as db:
             service = PriceFeedService()
@@ -33,6 +34,17 @@ def _scheduled_price_feed_job() -> None:
                 source="scheduler",
                 idempotency_key=compute_hourly_slot_key(prefix="sched"),
             )
+            if not result.duplicate_skipped:
+                summary = ClusteringService().recompute(db, run_id=result.run_id)
+                realtime_hub.broadcast_sync(
+                    "cluster_updated",
+                    {
+                        "run_id": result.run_id,
+                        "active_clusters": summary.active_clusters,
+                        "range_changed": summary.range_changed_count,
+                        "member_moved": summary.member_moved_count,
+                    },
+                )
             realtime_hub.broadcast_sync(
                 "price_run_completed",
                 {
@@ -44,6 +56,34 @@ def _scheduled_price_feed_job() -> None:
             )
     except Exception:
         logger.exception("Scheduled M1 price feed run failed")
+
+
+def _live_market_tick_job() -> None:
+    """Continuous real-time market price tick + scoped sub-second re-clustering."""
+    try:
+        with SessionLocal() as db:
+            service = PriceFeedService()
+            ticks = service.generate_live_micro_ticks(db, count=2)
+            if not ticks:
+                return
+            tick_result = service.ingest_live_ticks(db, ticks=ticks, source="live_stream")
+            if tick_result.run_id is not None and tick_result.affected_groups:
+                summary = ClusteringService().recompute(
+                    db,
+                    run_id=tick_result.run_id,
+                    comparable_groups=tick_result.affected_groups,
+                )
+                realtime_hub.broadcast_sync(
+                    "live_tick_applied",
+                    {
+                        "run_id": tick_result.run_id,
+                        "ticks_applied": tick_result.ticks_applied,
+                        "affected_groups": tick_result.affected_groups,
+                        "active_clusters": summary.active_clusters,
+                    },
+                )
+    except Exception:
+        logger.exception("Continuous live market tick failed")
 
 
 def create_app(custom_settings: Settings | None = None) -> FastAPI:
@@ -67,8 +107,20 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
                 max_instances=1,
                 coalesce=True,
             )
+            scheduler.add_job(
+                _live_market_tick_job,
+                "interval",
+                seconds=cfg.live_tick_interval_seconds,
+                id="gramik_live_tick_stream",
+                max_instances=1,
+                coalesce=True,
+            )
             scheduler.start()
-            logger.info("Started M1 price feed scheduler every %ss", cfg.feed_interval_seconds)
+            logger.info(
+                "Started M1 price feed (%ss) and live tick stream (%ss)",
+                cfg.feed_interval_seconds,
+                cfg.live_tick_interval_seconds,
+            )
 
         try:
             yield
@@ -107,6 +159,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         }
 
     app.include_router(catalog.router)
+    app.include_router(clusters.router)
     app.include_router(runs.router)
     app.include_router(retailers.router)
     app.include_router(webhook.router)

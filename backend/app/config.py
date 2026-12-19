@@ -40,10 +40,12 @@ class Settings(BaseSettings):
 
     # Price Feed & Clustering Scheduler
     feed_interval_seconds: int = Field(default=90, ge=10)
+    live_tick_interval_seconds: int = Field(default=15, ge=3)
     auto_start_scheduler: bool = True
     max_cluster_spread_pct: float = Field(default=3.5, gt=0.1, le=50.0)
     price_weight_alpha: float = Field(default=0.70, ge=0.0, le=1.0)
     alert_threshold_pct: float = Field(default=2.0, ge=0.1, le=50.0)
+    alert_cooldown_minutes: int = Field(default=30, ge=0)
 
     # Handover, Load Balancing & Price Lock
     max_active_chats_per_agent: int = Field(default=4, ge=1)

@@ -38,6 +38,22 @@ class PriceFeedResult:
     idempotency_key: str
 
 
+@dataclass(frozen=True)
+class LiveTickResult:
+    """Summary returned after real-time event-driven price tick ingestion."""
+
+    run_id: int | None
+    ticks_received: int
+    ticks_applied: int
+    stale_ignored: int
+    affected_groups: list[str]
+
+
+def _as_utc(dt: datetime) -> datetime:
+    """Normalize naive datetimes (e.g. from SQLite) to UTC-aware for safe comparison."""
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
 def _quantize_price(value: float | Decimal) -> Decimal:
     """Round prices cleanly to 2 decimal places (or whole rupees when simulated)."""
     return Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
@@ -275,6 +291,125 @@ class PriceFeedService:
             idempotency_key=idempotency_key,
             post_run_hook=post_run_hook,
         )
+
+    def ingest_live_ticks(
+        self,
+        db: Session,
+        ticks: list[tuple[int, int, Decimal, datetime | None]],
+        source: str = "live_stream",
+        event_key: str | None = None,
+    ) -> LiveTickResult:
+        """Apply real-time SKU-location price ticks with out-of-order monotonic timestamp guard."""
+        if not ticks:
+            return LiveTickResult(run_id=None, ticks_received=0, ticks_applied=0, stale_ignored=0, affected_groups=[])
+
+        now = utcnow()
+        products = {p.id: p for p in db.scalars(select(Product)).all()}
+
+        with self._run_lock:
+            run_key = event_key or f"{source}:{now.strftime('%Y%m%d%H%M%S%f')}"
+            existing_run = db.scalar(select(PriceRun).where(PriceRun.idempotency_key == run_key))
+            if existing_run is not None and existing_run.status == "completed":
+                return LiveTickResult(
+                    run_id=existing_run.id,
+                    ticks_received=len(ticks),
+                    ticks_applied=0,
+                    stale_ignored=0,
+                    affected_groups=[],
+                )
+
+            run = PriceRun(
+                started_at=now,
+                source=source,
+                status="running",
+                idempotency_key=run_key,
+            )
+            db.add(run)
+            db.flush()
+
+            applied = 0
+            stale = 0
+            affected_groups: set[str] = set()
+            for sku_id, location_id, raw_price, event_ts in ticks:
+                ts = _as_utc(event_ts or now)
+                price = _quantize_price(raw_price)
+                current = db.scalar(
+                    select(PriceCurrent).where(
+                        PriceCurrent.sku_id == sku_id,
+                        PriceCurrent.location_id == location_id,
+                    )
+                )
+                if current is not None and ts < _as_utc(current.updated_at):
+                    stale += 1
+                    continue
+
+                if current is None:
+                    db.add(PriceCurrent(sku_id=sku_id, location_id=location_id, price=price, updated_at=ts))
+                    applied += 1
+                elif Decimal(str(current.price)) != price:
+                    current.price = price
+                    current.updated_at = ts
+                    applied += 1
+                else:
+                    current.updated_at = ts
+
+                existing_hist = db.scalar(
+                    select(PriceHistory).where(
+                        PriceHistory.sku_id == sku_id,
+                        PriceHistory.location_id == location_id,
+                        PriceHistory.run_id == run.id,
+                    )
+                )
+                if existing_hist is None:
+                    db.add(
+                        PriceHistory(
+                            sku_id=sku_id,
+                            location_id=location_id,
+                            price=price,
+                            run_id=run.id,
+                            recorded_at=ts,
+                        )
+                    )
+                prod = products.get(sku_id)
+                if prod is not None:
+                    affected_groups.add(prod.comparable_group)
+
+            run.rows_in = len(ticks)
+            run.rows_changed = applied
+            run.finished_at = utcnow()
+            run.status = "completed"
+            db.commit()
+
+        return LiveTickResult(
+            run_id=run.id,
+            ticks_received=len(ticks),
+            ticks_applied=applied,
+            stale_ignored=stale,
+            affected_groups=sorted(affected_groups),
+        )
+
+    def generate_live_micro_ticks(
+        self,
+        db: Session,
+        count: int = 2,
+        seed: int | None = None,
+    ) -> list[tuple[int, int, Decimal, datetime]]:
+        """Sample 1-2 SKU-location pairs for continuous real-time market price ticks."""
+        rng = random.Random(seed)
+        rows = db.execute(select(PriceCurrent, Product).join(Product, PriceCurrent.sku_id == Product.id)).all()
+        if not rows:
+            return []
+        sample = rng.sample(rows, k=min(count, len(rows)))
+        now = utcnow()
+        out: list[tuple[int, int, Decimal, datetime]] = []
+        for pc, prod in sample:
+            prev = float(pc.price)
+            base = float(prod.base_price)
+            delta_pct = rng.uniform(-0.012, 0.014) + ((base - prev) / base) * 0.08
+            raw = max(base * 0.80, min(base * 1.25, prev * (1.0 + delta_pct)))
+            rounded = float(round(raw)) if raw >= 200 else round(raw * 2.0) / 2.0
+            out.append((pc.sku_id, pc.location_id, _quantize_price(rounded), now))
+        return out
 
 
 def compute_hourly_slot_key(dt: datetime | None = None, prefix: str = "hourly") -> str:

@@ -15,7 +15,8 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.db.base import SessionLocal, init_db
-from app.db.models import Agent, Location, PriceRun, Product, Retailer, utcnow
+from app.db.models import Agent, Cluster, Location, PriceRun, Product, Retailer, utcnow
+from app.services.clustering import ClusteringService
 from app.services.price_feed import PriceFeedService, PriceQuoteInput
 
 UP_DARK_STORES = [
@@ -231,9 +232,10 @@ def seed_all(db: Session, num_runs: int = 24) -> dict[str, int]:
 
     db.commit()
 
-    # 5. Historical 24+ Hourly Price Runs
+    # 5. Historical 24+ Hourly Price Runs + Incremental Clusters & 24h Trend History
     existing_runs = db.scalar(select(func.count(PriceRun.id))) or 0
     feed_service = PriceFeedService()
+    cluster_service = ClusteringService()
     if existing_runs < num_runs:
         now = utcnow()
         start_idx = existing_runs
@@ -265,13 +267,25 @@ def seed_all(db: Session, num_runs: int = 24) -> dict[str, int]:
             else:
                 quotes = feed_service.generate_simulated_quotes(db, seed=1000 + step)
 
-            feed_service.ingest_batch(
+            res = feed_service.ingest_batch(
                 db=db,
                 quotes=quotes,
                 source="seed",
                 idempotency_key=idem_key,
                 recorded_at=run_time,
             )
+            cluster_service.recompute(
+                db,
+                run_id=res.run_id,
+                recorded_at=run_time,
+                sync_retailers=(step == num_runs - 1),
+            )
+
+    # Ensure active clusters exist if runs were seeded earlier without clustering.
+    if (db.scalar(select(func.count(Cluster.id)).where(Cluster.is_active.is_(True))) or 0) == 0:
+        latest_run = db.scalar(select(PriceRun).order_by(PriceRun.id.desc()))
+        if latest_run is not None:
+            cluster_service.recompute(db, run_id=latest_run.id)
 
     return {
         "products": db.scalar(select(func.count(Product.id))) or 0,
@@ -279,6 +293,7 @@ def seed_all(db: Session, num_runs: int = 24) -> dict[str, int]:
         "agents": db.scalar(select(func.count(Agent.id))) or 0,
         "retailers": db.scalar(select(func.count(Retailer.id))) or 0,
         "price_runs": db.scalar(select(func.count(PriceRun.id))) or 0,
+        "clusters": db.scalar(select(func.count(Cluster.id)).where(Cluster.is_active.is_(True))) or 0,
     }
 
 
