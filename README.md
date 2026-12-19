@@ -35,11 +35,11 @@ flowchart LR
     CONSOLE -->|Outbound Reply + Dispatch| WA
 ```
 
-### Tech Stack
-- **Backend**: Python 3.14, FastAPI, SQLAlchemy 2.0, Alembic, Pydantic Settings, APScheduler, `qrcode`, `httpx`
-- **ML & NLU**: `scikit-learn` (`AgglomerativeClustering`), `scipy` (`linear_sum_assignment`), `numpy`, `rapidfuzz` (+ optional OpenAI/Gemini fallback)
-- **Database**: **Supabase PostgreSQL** (`psycopg3` + Supavisor pooler compatibility via `prepare_threshold=None` + `NullPool` and SQL DDL in `supabase/migrations/001_initial_schema.sql`) with zero-config **SQLite** local fallback (`sqlite:///./gramik.db`)
-- **Frontend**: React 18, TypeScript, Vite, Tailwind CSS v4, Recharts, Lucide Icons, WebSockets (`/ws/live`)
+### Tech Stack & Why
+- **Backend (`Python 3.14` + `FastAPI` + `APScheduler`)**: Keeps REST APIs, Meta webhook handling, `scikit-learn`/`scipy` ML clustering, and scheduled/streaming jobs in one cohesive, strictly typed service with minimal latency.
+- **ML & NLU (`scikit-learn` + `scipy` + `numpy` + `rapidfuzz`)**: Deterministic, interpretable Agglomerative clustering, Hungarian ID matching, and offline Hindi/Hinglish fuzzy SKU matching with optional OpenAI/Gemini enhancement.
+- **Database (`Supabase PostgreSQL` + `SQLAlchemy 2.0` + `Alembic` + `SQLite` fallback)**: Supavisor-safe Postgres (`psycopg3`, `prepare_threshold=None`, `NullPool`, RLS enabled in `supabase/migrations/001_initial_schema.sql`) for production & Vercel, with zero-config SQLite for instant offline review.
+- **Frontend (`React 18` + `TypeScript` + `Vite` + `Tailwind v4` + `Recharts`)**: Lightweight real-time operator console and WhatsApp simulator connected via `/ws/live`, Supabase Realtime, and serverless polling fallback.
 
 ---
 
@@ -76,7 +76,11 @@ Open **http://localhost:5173** — default view is **Split Demo** (WhatsApp Simu
 Set in `.env`:
 - `WHATSAPP_MODE=meta`
 - `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_APP_SECRET`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_ACCESS_TOKEN`
-- Point your Meta App Webhook Callback URL to `https://<your-domain>/webhook/whatsapp`.
+- Point your Meta App Webhook Callback URL to `https://<your-domain>/webhook/whatsapp` (and subscribe to `messages`). QR images upload via Meta Media API as PNG, and voice notes download `.ogg` audio for Whisper/Gemini transcription.
+
+### Option D: Docker Compose or Vercel Deployment
+- **Docker**: `Copy-Item .env.example .env; docker compose up --build`
+- **Vercel + Supabase**: Import the GitHub repo in Vercel (`vercel.json` uses Vercel Services to deploy `frontend/` + `backend/` + hourly `/api/runs/cron` schedule), add `DATABASE_URL`, `CRON_SECRET`, and optional `SUPABASE_*` / `WHATSAPP_*` environment variables in Vercel Project Settings.
 
 ### Run Automated Tests
 ```powershell
@@ -141,11 +145,19 @@ All bot messages keep lines short for low-end phones, Hindi-first (Hinglish defa
 
 ---
 
-## 7. Status, Scope & Known Limitations
+## 7. What Is Done, What Is Not Done & Known Issues
 
-- **Done**: M1–M6 core requirements, all 5 bonus features (24h cluster trend charts, Devanagari/Hinglish fuzzy NLU + optional LLM fallback, agent overflow load balancing, voice-note STT ordering, 30-min price lock), Sandbox UPI QR + UTR sharing/fraud check, Simulated Dark-Store Delivery Routing, React 4-view Ops UI, Alembic + Supabase SQL migrations, and automated pytest suite.
-- **Out of Scope / Simulated (Section 3.3)**: Payments use an offline Sandbox UPI URI (`gramik.sandbox@okicici`) and manual/agent UTR confirmation rather than live bank settlement; delivery routing uses Haversine district/pin coordinates rather than live GPS telematics.
-- **Known Limitations**: Real audio file transcription requires configuring `OPENAI_API_KEY` or `GEMINI_API_KEY` (simulator voice-note presets work offline via transcript hints); optional LLM fallback stays disabled in `offline` NLU mode when no API key is set.
+- **What is done**:
+  - Full M1–M6 pipeline (idempotent hourly + real-time price stream, two-stage Agglomerative + Hungarian clustering, change log, Annexure-A WhatsApp bot over Meta webhook + simulator, non-spam threshold/cooldown alerts, cluster agent handover).
+  - All 5 Section 3.2 bonus items (24h cluster trend charts, Devanagari/Hinglish fuzzy NLU + optional LLM fallback, overflow load balancing, voice-note STT ordering, 30-min price lock).
+  - Sandbox UPI QR (SVG in UI, PNG upload in Meta API) + 12-digit UTR verification with duplicate-UTR check, Dark-Store multi-stop Haversine delivery routing, Supabase RLS SQL migration, `vercel.json` deployment config, and 18 passing pytest cases.
+- **What is not done (out of scope / intentionally simulated per Section 3.3)**:
+  - Live bank/NPCI settlement (uses Sandbox UPI URI `gramik.sandbox@okicici` + agent/manual UTR verification).
+  - Production Meta WhatsApp Business verification (built for Meta Cloud API test number + webhook).
+  - Live GPS fleet tracking / external mandi ERP feeds (uses simulated dark-store coordinates + simulated/CSV price feeds).
+- **Known issues**:
+  - Voice-note `.ogg` audio transcription from real WhatsApp phones requires setting `OPENAI_API_KEY` or `GEMINI_API_KEY` in `.env` (simulator voice presets use transcript hints offline).
+  - On serverless Vercel deployments, in-process APScheduler is disabled (`VERCEL=1`); hourly price runs execute via Vercel Schedules (`/api/runs/cron`) and live UI updates use 5s polling / Supabase Realtime rather than persistent WebSockets.
 
 ---
 
