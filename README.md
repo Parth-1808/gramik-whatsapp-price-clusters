@@ -7,9 +7,9 @@ Automated hourly & real-time agri-input price ingestion, market clustering, What
 | **API & Workers** | Python 3.14, FastAPI, APScheduler (local) / Vercel Schedules (serverless) |
 | **ML & NLU** | `scikit-learn` (Agglomerative), `scipy` (Hungarian assignment), `rapidfuzz` (Hinglish/Devanagari) |
 | **Database** | Supabase PostgreSQL (`psycopg3`, Supavisor-compatible + RLS) · SQLite local fallback |
-| **Web Console** | React 18, TypeScript, Vite, Tailwind CSS, Recharts, WebSockets + Supabase Realtime |
+| **Web Console** | React 18, TypeScript, Vite, Tailwind CSS, Recharts, Leaflet, WebSockets + Supabase Realtime |
 | **WhatsApp** | Meta Cloud API (`GET/POST /webhook/whatsapp`, HMAC-SHA256, `wa_message_id` dedup) + local UI runner |
-| **Tests** | `pytest` (`18/18` passing) · `tsc -b && vite build` |
+| **Tests** | `pytest` (`19/19` passing) · `tsc -b && vite build` |
 
 ---
 
@@ -43,8 +43,8 @@ flowchart LR
 │   │   └── services/       # price_feed.py, clustering.py, alerts.py, nlu.py, stt.py, whatsapp_bot.py, handover.py, payment.py, routing.py, transport.py
 │   ├── alembic/            # Schema migrations (8c906a28c161_initial_schema.py)
 │   ├── scripts/seed_data.py# Seeds 28 SKUs, 4 UP dark stores, 3 agents, 100 retailers, 24 hourly runs
-│   └── tests/              # 18 automated tests covering M1-M6, Meta media, cron, payments, routing
-├── frontend/src/           # App.tsx, WhatsAppSimulator.tsx, AgentConsole.tsx, ClustersRoutingOps.tsx
+│   └── tests/              # 19 automated tests covering M1-M6, Meta media, Sarvam AI, cron, payments, routing
+├── frontend/src/           # App.tsx, WhatsAppSimulator.tsx, AgentConsole.tsx, ClustersRoutingOps.tsx, DeliveryMap.tsx
 ├── supabase/migrations/    # 001_initial_schema.sql (Postgres DDL + Row Level Security)
 ├── vercel.json             # Vercel Services (Vite + FastAPI) + hourly /api/runs/cron schedule
 └── docker-compose.yml      # Local multi-container stack
@@ -62,7 +62,7 @@ Raw global K-Means on INR prices mixes incompatible products (e.g., a ₹350 pes
    Pairwise distance combines current price band and 24-hour movement profile (`1h`, `3h`, `6h`, `24h` deltas):
    $$D(i, j) = \alpha \cdot \frac{|p_i - p_j|}{\text{median}(p)} + (1 - \alpha) \cdot \text{mean}_{h \in \{1,3,6,24\}} |\Delta_{i,h} - \Delta_{j,h}|$$
    Defaults: $\alpha = 0.70$ (`PRICE_WEIGHT_ALPHA`), `distance_threshold = 0.035` (`MAX_CLUSTER_SPREAD_PCT = 3.5%`). Complete linkage bounds intra-cluster spread strictly.
-3. **Cluster ID Stability**: `scipy.optimize.linear_sum_assignment` matches previous and new clusters by Jaccard member overlap + average price proximity so unchanged clusters keep stable IDs and agent ownership. Diffs log to `cluster_change_log` (`created`, `removed`, `range_changed`, `member_moved`).
+3. **Cluster ID Stability & Count**: Partitioning the `17` comparable groups with `3.5%` complete-linkage dynamically yields **~28–32 active clusters** (`1` pan-district cluster per stable group, splitting into `2–4` regional clusters when a district diverges, e.g., Barabanki DAP). `scipy.optimize.linear_sum_assignment` matches previous and new clusters by Jaccard member overlap + average price proximity so unchanged clusters keep stable IDs and agent ownership. Diffs log to `cluster_change_log` (`created`, `removed`, `range_changed`, `member_moved`).
 
 ### Update Frequency
 | Trigger | Scope | Cadence |
@@ -172,7 +172,7 @@ Bot: Aapko Rahul Verma se jod rahe hain. Wo jaldi reply karenge.
 
 | Status | Details |
 | :--- | :--- |
-| **Done** | M1–M6 pipeline; all 5 bonus features (24h cluster trends, Devanagari/Hinglish NLU + LLM fallback, overflow load balancing, voice-note STT, 30m price lock); UPI QR + duplicate-UTR guard; dark-store Haversine routing; Supabase RLS SQL; `vercel.json`; 18 pytest cases. |
+| **Done** | M1–M6 pipeline; all 5 bonus features (24h cluster trends, Devanagari/Hinglish NLU + Sarvam/OpenAI/Gemini fallback, overflow load balancing, Sarvam `saaras:v4`/Whisper STT, 30m price lock); UPI QR + duplicate-UTR guard; dark-store Haversine routing + Leaflet map; Supabase RLS SQL; `vercel.json`; 19 pytest cases. |
 | **Not Done (Section 3.3 Out of Scope)** | Live bank/NPCI settlement (uses Sandbox UPI URI `gramik.sandbox@okicici` + agent UTR approval); Meta Business verification; live GPS telematics / external mandi ERP integration. |
-| **Known Issues** | Real `.ogg` audio transcription on Meta webhooks requires `OPENAI_API_KEY` or `GEMINI_API_KEY`; on Vercel serverless, `APScheduler` disables (`VERCEL=1`) in favor of `/api/runs/cron` and 5s polling / Supabase Realtime fallback. |
+| **Known Issues** | Real `.ogg` audio transcription and LLM fallback require `SARVAM_API_KEY` (`deepseekv4.1-flash-1214` + `saaras:v4`), `OPENAI_API_KEY`, or `GEMINI_API_KEY`; on Vercel serverless, `APScheduler` disables (`VERCEL=1`) in favor of `/api/runs/cron` and 5s polling / Supabase Realtime fallback. |
 | **Where AI Was Used** | AI coding assistance was used for boilerplate FastAPI/React scaffolding, synthetic UP SKU/retailer seed fixtures, and pytest generation. Clustering math, Hungarian assignment, DB uniqueness constraints, and state-machine transitions were reviewed and verified end-to-end. |
