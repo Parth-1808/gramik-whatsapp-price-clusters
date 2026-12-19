@@ -14,6 +14,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
+from app.services.locks import pipeline_lock
 from app.db.models import (
     Agent,
     Cluster,
@@ -128,6 +129,23 @@ class ClusteringService:
         sync_retailers: bool = True,
     ) -> ClusteringSummary:
         """Re-cluster current prices (full catalog or scoped groups), log diffs, and sync retailers."""
+        with pipeline_lock:
+            return self._recompute_locked(
+                db=db,
+                run_id=run_id,
+                comparable_groups=comparable_groups,
+                recorded_at=recorded_at,
+                sync_retailers=sync_retailers,
+            )
+
+    def _recompute_locked(
+        self,
+        db: Session,
+        run_id: int | None = None,
+        comparable_groups: list[str] | None = None,
+        recorded_at: datetime | None = None,
+        sync_retailers: bool = True,
+    ) -> ClusteringSummary:
         if run_id is None:
             latest_run = db.scalar(select(PriceRun).order_by(PriceRun.id.desc()))
             if latest_run is None:
@@ -217,9 +235,10 @@ class ClusteringService:
             if c.agent_id in agent_cluster_counts:
                 agent_cluster_counts[c.agent_id] += 1
 
-        # Clear memberships only for target groups so partial live-tick recomputes never drop others.
-        if active_cluster_ids:
-            db.execute(delete(ClusterMember).where(ClusterMember.cluster_id.in_(active_cluster_ids)))
+        # Clear memberships by target SKU IDs to guarantee zero stale/duplicate (sku_id, location_id) rows.
+        target_sku_ids = sorted({p.sku_id for pts in grouped_points.values() for p in pts})
+        if target_sku_ids:
+            db.execute(delete(ClusterMember).where(ClusterMember.sku_id.in_(target_sku_ids)))
             db.flush()
 
         for group_name, points in sorted(grouped_points.items()):

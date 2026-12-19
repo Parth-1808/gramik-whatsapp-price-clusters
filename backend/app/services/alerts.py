@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
+from app.services.locks import pipeline_lock
 from app.db.models import (
     Cluster,
     ClusterHistory,
@@ -64,6 +65,21 @@ class AlertService:
         ignore_cooldown: bool = False,
     ) -> AlertDispatchSummary:
         """Send at most one Annexure A3 price alert per affected retailer for clusters crossing threshold."""
+        with pipeline_lock:
+            return self._dispatch_locked(
+                db=db,
+                run_id=run_id,
+                candidate_cluster_ids=candidate_cluster_ids,
+                ignore_cooldown=ignore_cooldown,
+            )
+
+    def _dispatch_locked(
+        self,
+        db: Session,
+        run_id: int,
+        candidate_cluster_ids: list[int] | None = None,
+        ignore_cooldown: bool = False,
+    ) -> AlertDispatchSummary:
         stmt = select(Cluster).where(Cluster.is_active.is_(True))
         if candidate_cluster_ids:
             stmt = stmt.where(Cluster.id.in_(candidate_cluster_ids))
@@ -85,6 +101,9 @@ class AlertService:
         current_prices = {
             (pc.sku_id, pc.location_id): float(pc.price)
             for pc in db.scalars(select(PriceCurrent)).all()
+        }
+        conv_cache: dict[int, Conversation] = {
+            c.retailer_id: c for c in db.scalars(select(Conversation)).all()
         }
 
         for cluster in clusters:
@@ -178,7 +197,7 @@ class AlertService:
                         f"1. Order karein 2. Agent se baat karein"
                     )
 
-                conversation = db.scalar(
+                conversation = conv_cache.get(retailer.id) or db.scalar(
                     select(Conversation).where(Conversation.retailer_id == retailer.id)
                 )
                 if conversation is None:
@@ -190,6 +209,7 @@ class AlertService:
                     )
                     db.add(conversation)
                     db.flush()
+                conv_cache[retailer.id] = conversation
 
                 # Never hijack a retailer currently chatting with a human or mid-cart checkout.
                 if conversation.state in {"NEW", "IDLE", "VIEWING_RATE", "PRICE_ALERT_SENT"}:

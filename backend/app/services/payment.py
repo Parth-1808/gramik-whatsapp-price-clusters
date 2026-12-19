@@ -28,6 +28,17 @@ def generate_upi_qr_data_uri(upi_uri: str) -> str:
     return f"data:image/svg+xml;base64,{b64}"
 
 
+def generate_upi_qr_png_bytes(upi_uri: str) -> bytes:
+    """Generate a crisp PNG UPI QR image for Meta WhatsApp Cloud API media upload."""
+    qr = qrcode.QRCode(version=None, error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=10, border=3)
+    qr.add_data(upi_uri)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
 def build_upi_uri(order_number: str, amount: float) -> str:
     """Build standard NPCI UPI deep link URI for a specific order total."""
     return (

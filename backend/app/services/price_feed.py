@@ -14,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.models import Location, PriceCurrent, PriceHistory, PriceRun, Product, utcnow
+from app.services.locks import pipeline_lock
 
 
 @dataclass(frozen=True)
@@ -62,7 +63,7 @@ def _quantize_price(value: float | Decimal) -> Decimal:
 class PriceFeedService:
     """M1: Idempotent price ingestion, CSV batch loader, and hourly simulator."""
 
-    _run_lock = threading.Lock()
+    _run_lock = pipeline_lock
 
     def ingest_batch(
         self,

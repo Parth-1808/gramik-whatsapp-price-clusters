@@ -16,6 +16,7 @@ from app.db.supabase_client import get_supabase_client
 from sqlalchemy import func, select
 from app.services.alerts import AlertService
 from app.services.clustering import ClusteringService
+from app.services.locks import pipeline_lock
 from app.services.price_feed import PriceFeedService, compute_hourly_slot_key
 from app.services.transport import realtime_hub
 
@@ -26,7 +27,7 @@ settings = get_settings()
 def _scheduled_price_feed_job() -> None:
     """Periodic M1 price feed reconciliation + full M2/M3 clustering."""
     try:
-        with SessionLocal() as db:
+        with pipeline_lock, SessionLocal() as db:
             service = PriceFeedService()
             quotes = service.generate_simulated_quotes(db)
             if not quotes:
@@ -69,7 +70,7 @@ def _scheduled_price_feed_job() -> None:
 def _live_market_tick_job() -> None:
     """Continuous real-time market price tick + scoped sub-second re-clustering."""
     try:
-        with SessionLocal() as db:
+        with pipeline_lock, SessionLocal() as db:
             service = PriceFeedService()
             ticks = service.generate_live_micro_ticks(db, count=2)
             if not ticks:

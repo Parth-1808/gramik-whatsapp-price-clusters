@@ -9,6 +9,7 @@ import type {
   PriceRunItem,
   QueueItem,
   RetailerItem,
+  WhatsAppConfigStatus,
 } from "../types";
 
 async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -24,6 +25,7 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getWhatsAppConfig: () => apiJson<WhatsAppConfigStatus>("/api/whatsapp/config"),
   getLocations: () => apiJson<LocationItem[]>("/api/catalog/locations"),
   getClusters: () => apiJson<ClusterItem[]>("/api/clusters"),
   getClusterChanges: (limit = 40) => apiJson<ClusterChangeItem[]>(`/api/clusters/changes?limit=${limit}`),

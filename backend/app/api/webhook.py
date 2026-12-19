@@ -23,6 +23,7 @@ from app.schemas.whatsapp import (
     MetaWebhookPayload,
     SimulatorInboundRequest,
 )
+from app.services.stt import VoiceNoteTranscriber
 from app.services.transport import (
     WhatsAppTransport,
     get_or_create_retailer_conversation,
@@ -68,6 +69,27 @@ def process_whatsapp_payload(
                 )
 
                 body_text, msg_type, msg_meta = inbound.extract_body_and_type()
+
+                # In live Meta Cloud API mode, download inbound audio bytes and transcribe immediately.
+                if (
+                    msg_type == "audio"
+                    and not body_text
+                    and not msg_meta.get("audio_base64")
+                    and msg_meta.get("audio_id")
+                    and settings.whatsapp_mode == "meta"
+                ):
+                    downloaded = transport.download_meta_media(str(msg_meta["audio_id"]))
+                    if downloaded is not None:
+                        audio_bytes, dl_mime = downloaded
+                        stt_res = VoiceNoteTranscriber(settings=settings).transcribe(
+                            audio_bytes=audio_bytes,
+                            mime_type=dl_mime,
+                        )
+                        if stt_res.success and stt_res.text:
+                            body_text = stt_res.text
+                            msg_meta["transcript_hint"] = stt_res.text
+                            msg_meta["stt_provider"] = stt_res.provider
+
                 inbound_msg = Message(
                     conversation_id=conversation.id,
                     retailer_id=retailer.id,
@@ -156,6 +178,11 @@ def send_from_whatsapp_simulator(
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
     """Convert simulator input into an official Meta Cloud API webhook payload and process it."""
+    if settings.whatsapp_mode != "simulator":
+        raise HTTPException(
+            status_code=403,
+            detail="Simulator endpoint is disabled when WHATSAPP_MODE=meta. Send messages via real WhatsApp.",
+        )
     norm_phone = normalize_phone(req.phone)
     wamid = req.wa_message_id or f"wamid.in.{uuid.uuid4().hex[:20]}"
 
@@ -213,8 +240,19 @@ def send_from_whatsapp_simulator(
 @router.get("/api/whatsapp/config")
 def get_whatsapp_config_status(settings: Settings = Depends(get_settings)) -> dict[str, Any]:
     """Expose non-secret WhatsApp webhook & transport readiness status."""
+    missing: list[str] = []
+    if settings.whatsapp_mode == "meta":
+        if not settings.whatsapp_phone_number_id:
+            missing.append("WHATSAPP_PHONE_NUMBER_ID")
+        if not settings.whatsapp_access_token:
+            missing.append("WHATSAPP_ACCESS_TOKEN")
+        if not settings.whatsapp_app_secret:
+            missing.append("WHATSAPP_APP_SECRET")
     return {
         "mode": settings.whatsapp_mode,
+        "simulator_enabled": settings.whatsapp_mode == "simulator",
+        "live_ready": settings.whatsapp_mode == "meta" and len(missing) == 0,
+        "missing_env_vars": missing,
         "webhook_verify_path": "/webhook/whatsapp",
         "webhook_receive_path": "/webhook/whatsapp",
         "simulator_send_path": "/api/simulator/whatsapp",
@@ -222,4 +260,5 @@ def get_whatsapp_config_status(settings: Settings = Depends(get_settings)) -> di
         "hmac_signature_enforced": bool(settings.whatsapp_app_secret),
         "meta_phone_number_configured": bool(settings.whatsapp_phone_number_id),
         "meta_access_token_configured": bool(settings.whatsapp_access_token),
+        "stt_configured": bool(settings.openai_api_key or settings.gemini_api_key),
     }

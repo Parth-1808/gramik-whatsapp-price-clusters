@@ -285,9 +285,24 @@ export function ClustersRoutingOps({ refreshSignal, onDataMutated }: ClustersRou
             {rightTab === "runs" && (
               <div className="space-y-3">
                 <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 space-y-2">
-                  <p className="text-[11px] font-semibold text-slate-300 flex items-center gap-1.5">
-                    <Upload className="h-3.5 w-3.5 text-emerald-400" /> Quick CSV Price Feed Ingestion
-                  </p>
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-[11px] font-semibold text-slate-300 flex items-center gap-1.5">
+                      <Upload className="h-3.5 w-3.5 text-emerald-400" /> CSV Price Feed Ingestion
+                    </p>
+                    <label className="cursor-pointer rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-300 hover:border-emerald-500/60 hover:text-emerald-300 transition">
+                      Load .csv file
+                      <input
+                        type="file"
+                        accept=".csv,text/csv"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (!file) return;
+                          void file.text().then(setCsvInput);
+                        }}
+                      />
+                    </label>
+                  </div>
                   <textarea
                     rows={3}
                     value={csvInput}
@@ -381,7 +396,7 @@ export function ClustersRoutingOps({ refreshSignal, onDataMutated }: ClustersRou
                   <g key={loc.id}>
                     <circle cx={pt.x} cy={pt.y} r="7" fill="#10b981" fillOpacity="0.2" stroke="#10b981" strokeWidth="1.5" />
                     <circle cx={pt.x} cy={pt.y} r="3" fill="#10b981" />
-                    <text x={pt.x + 9} y={pt.y + 3} fontSize="10" fill="#cbd5e1" fontWeight="600">
+                    <text x={pt.x} y={pt.y - 11} textAnchor="middle" fontSize="9.5" fill="#cbd5e1" fontWeight="600">
                       {loc.district} Hub
                     </text>
                   </g>

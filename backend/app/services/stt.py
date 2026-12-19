@@ -27,6 +27,7 @@ class VoiceNoteTranscriber:
         self,
         transcript_hint: str | None = None,
         audio_base64: str | None = None,
+        audio_bytes: bytes | None = None,
         mime_type: str = "audio/ogg",
     ) -> TranscriptionResult:
         """Transcribe audio payload into Hindi/Hinglish text for the bot NLU."""
@@ -37,28 +38,34 @@ class VoiceNoteTranscriber:
                 success=True,
             )
 
-        if audio_base64 and self.settings.stt_provider != "offline":
+        raw_bytes = audio_bytes
+        if raw_bytes is None and audio_base64:
+            try:
+                raw_bytes = base64.b64decode(audio_base64.split(",")[-1])
+            except Exception:
+                raw_bytes = None
+
+        if raw_bytes and self.settings.stt_provider != "offline":
             if self.settings.openai_api_key:
-                text = self._transcribe_whisper(audio_base64, mime_type)
+                text = self._transcribe_whisper(raw_bytes, mime_type)
                 if text:
                     return TranscriptionResult(text=text, provider="openai_whisper", success=True)
             if self.settings.gemini_api_key:
-                text = self._transcribe_gemini(audio_base64, mime_type)
+                text = self._transcribe_gemini(raw_bytes, mime_type)
                 if text:
                     return TranscriptionResult(text=text, provider="gemini_audio", success=True)
 
         return TranscriptionResult(text="", provider="unavailable", success=False)
 
-    def _transcribe_whisper(self, audio_base64: str, mime_type: str) -> str:
-        """Call OpenAI Whisper API on raw base64 audio bytes."""
+    def _transcribe_whisper(self, raw: bytes, mime_type: str) -> str:
+        """Call OpenAI Whisper API on raw audio bytes."""
         try:
-            raw = base64.b64decode(audio_base64.split(",")[-1])
             ext = "webm" if "webm" in mime_type else "ogg"
             with httpx.Client(timeout=15.0) as client:
                 resp = client.post(
                     "https://api.openai.com/v1/audio/transcriptions",
                     headers={"Authorization": f"Bearer {self.settings.openai_api_key}"},
-                    files={"file": (f"voice.{ext}", raw, mime_type)},
+                    files={"file": (f"voice.{ext}", raw, mime_type.split(";")[0])},
                     data={"model": "whisper-1", "language": "hi"},
                 )
             if resp.status_code < 300:
@@ -67,10 +74,10 @@ class VoiceNoteTranscriber:
             pass
         return ""
 
-    def _transcribe_gemini(self, audio_base64: str, mime_type: str) -> str:
+    def _transcribe_gemini(self, raw: bytes, mime_type: str) -> str:
         """Call Gemini Multimodal audio transcription."""
         try:
-            b64_data = audio_base64.split(",")[-1]
+            b64_data = base64.b64encode(raw).decode("ascii")
             url = (
                 "https://generativelanguage.googleapis.com/v1beta/models/"
                 f"gemini-2.0-flash:generateContent?key={self.settings.gemini_api_key}"
@@ -80,7 +87,7 @@ class VoiceNoteTranscriber:
                     {
                         "parts": [
                             {"text": "Transcribe this Indian agri-input retailer voice note into plain Hindi/Hinglish text only."},
-                            {"inline_data": {"mime_type": mime_type, "data": b64_data}},
+                            {"inline_data": {"mime_type": mime_type.split(";")[0], "data": b64_data}},
                         ]
                     }
                 ]

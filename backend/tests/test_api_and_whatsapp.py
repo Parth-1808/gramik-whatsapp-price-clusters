@@ -176,3 +176,147 @@ def test_simulator_and_rest_apis_end_to_end(
     assert len(msgs) >= 2
     assert msgs[-2]["direction"] == "inbound"
     assert msgs[-1]["direction"] == "outbound_bot"
+
+
+def test_meta_cloud_api_png_qr_upload_audio_download_and_simulator_gate(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify real Meta mode gates simulator endpoint, uploads PNG QR media, and downloads audio notes."""
+    seed_all(db_session)
+    meta_settings = Settings(
+        app_env="test",
+        auto_start_scheduler=False,
+        whatsapp_mode="meta",
+        whatsapp_verify_token="meta_verify",
+        whatsapp_app_secret="",
+        whatsapp_phone_number_id="100200300",
+        whatsapp_access_token="EAATestToken",
+        openai_api_key="sk-test-whisper",
+        stt_provider="auto",
+        nlu_provider="offline",
+    )
+
+    recorded_calls: list[tuple[str, str, dict | None]] = []
+    msg_seq = {"n": 0}
+
+    class FakeResp:
+        def __init__(self, status_code: int, json_data: dict | None = None, content: bytes = b"") -> None:
+            self.status_code = status_code
+            self._json = json_data or {}
+            self.content = content
+            self.text = json.dumps(self._json)
+
+        def json(self) -> dict:
+            return self._json
+
+    class FakeHttpxClient:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def __enter__(self) -> "FakeHttpxClient":
+            return self
+
+        def __exit__(self, *_args) -> None:
+            return None
+
+        def get(self, url: str, **_kwargs) -> FakeResp:
+            recorded_calls.append(("GET", url, None))
+            if "graph.facebook.com" in url:
+                return FakeResp(200, {"url": "https://cdn.meta.test/audio.ogg", "mime_type": "audio/ogg"})
+            return FakeResp(200, content=b"OggS_fake_audio_bytes")
+
+        def post(self, url: str, **kwargs) -> FakeResp:
+            payload = kwargs.get("json")
+            recorded_calls.append(("POST", url, payload))
+            if url.endswith("/media"):
+                return FakeResp(200, {"id": "media_qr_png_999"})
+            if "audio/transcriptions" in url:
+                return FakeResp(200, {"text": "20 bag dap bhejo"})
+            msg_seq["n"] += 1
+            return FakeResp(200, {"messages": [{"id": f"wamid.meta.real.{msg_seq['n']}"}]})
+
+    monkeypatch.setattr("app.services.transport.httpx.Client", FakeHttpxClient)
+    monkeypatch.setattr("app.services.stt.httpx.Client", FakeHttpxClient)
+
+    app = create_app(custom_settings=meta_settings)
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[get_settings] = lambda: meta_settings
+
+    with TestClient(app) as client:
+        cfg = client.get("/api/whatsapp/config").json()
+        assert cfg["mode"] == "meta"
+        assert cfg["live_ready"] is False  # app_secret empty in this test
+        assert cfg["simulator_enabled"] is False
+
+        # Simulator endpoint is blocked when WHATSAPP_MODE=meta.
+        sim_blocked = client.post(
+            "/api/simulator/whatsapp",
+            json={"phone": "+919795000000", "body": "DAP ka rate"},
+        )
+        assert sim_blocked.status_code == 403
+
+        # 1. Real Meta voice-note webhook arrives with media ID -> downloaded & transcribed via Whisper.
+        audio_webhook = {
+            "object": "whatsapp_business_account",
+            "entry": [
+                {
+                    "id": "waba-live",
+                    "changes": [
+                        {
+                            "field": "messages",
+                            "value": {
+                                "contacts": [{"profile": {"name": "Ramesh Sharma"}, "wa_id": "919795000000"}],
+                                "messages": [
+                                    {
+                                        "from": "919795000000",
+                                        "id": "wamid.live.audio.1",
+                                        "timestamp": "1766100100",
+                                        "type": "audio",
+                                        "audio": {"id": "meta_audio_555", "mime_type": "audio/ogg"},
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                }
+            ],
+        }
+        r_audio = client.post("/webhook/whatsapp", json=audio_webhook)
+        assert r_audio.status_code == 200
+        assert "IFFCO DAP 50kg x 20" in r_audio.json()["replies"][0]["body"]
+
+        # 2. Retailer confirms ("1") -> triggers Meta /media PNG QR upload + /messages type=image!
+        confirm_webhook = {
+            "object": "whatsapp_business_account",
+            "entry": [
+                {
+                    "id": "waba-live",
+                    "changes": [
+                        {
+                            "field": "messages",
+                            "value": {
+                                "contacts": [{"profile": {"name": "Ramesh Sharma"}, "wa_id": "919795000000"}],
+                                "messages": [
+                                    {
+                                        "from": "919795000000",
+                                        "id": "wamid.live.confirm.2",
+                                        "timestamp": "1766100150",
+                                        "type": "text",
+                                        "text": {"body": "1"},
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                }
+            ],
+        }
+        r_confirm = client.post("/webhook/whatsapp", json=confirm_webhook)
+        assert r_confirm.status_code == 200
+        assert any(u.endswith("/media") for m, u, _ in recorded_calls if m == "POST")
+        assert any(
+            p and p.get("type") == "image" and p.get("image", {}).get("id") == "media_qr_png_999"
+            for m, _, p in recorded_calls
+            if m == "POST"
+        )

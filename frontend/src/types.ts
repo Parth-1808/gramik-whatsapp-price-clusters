@@ -234,3 +234,18 @@ export interface LiveEvent {
   payload: Record<string, unknown>;
   timestamp: string;
 }
+
+export interface WhatsAppConfigStatus {
+  mode: "simulator" | "meta";
+  simulator_enabled: boolean;
+  live_ready: boolean;
+  missing_env_vars: string[];
+  webhook_verify_path: string;
+  webhook_receive_path: string;
+  simulator_send_path: string;
+  api_version: string;
+  hmac_signature_enforced: boolean;
+  meta_phone_number_configured: boolean;
+  meta_access_token_configured: boolean;
+  stt_configured: boolean;
+}

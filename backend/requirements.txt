@@ -26,3 +26,4 @@ APScheduler>=3.10.4
 # Testing & QR
 pytest>=8.3.0
 qrcode>=8.0
+pillow>=10.0.0

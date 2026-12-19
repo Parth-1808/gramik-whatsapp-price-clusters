@@ -84,9 +84,11 @@ class WhatsAppBotEngine:
 
         # Bonus #4: Voice-note speech-to-text -> identical bot flow.
         if msg_type == "audio":
+            audio_bytes = meta.pop("audio_bytes", None)
             stt_res = self.stt.transcribe(
                 transcript_hint=meta.get("transcript_hint") or effective_text,
                 audio_base64=meta.get("audio_base64"),
+                audio_bytes=audio_bytes if isinstance(audio_bytes, bytes) else None,
                 mime_type=meta.get("mime_type") or "audio/ogg",
             )
             if not stt_res.success or not stt_res.text:

@@ -9,6 +9,7 @@ interface WhatsAppSimulatorProps {
   onSelectPhone: (phone: string) => void;
   refreshSignal: number;
   onAfterMessage: () => void;
+  isMetaMode?: boolean;
 }
 
 const QUICK_CHIPS = ["Namaste", "DAP ka rate", "1", "2", "3", "20", "status", "cod"];
@@ -25,6 +26,7 @@ export function WhatsAppSimulator({
   onSelectPhone,
   refreshSignal,
   onAfterMessage,
+  isMetaMode = false,
 }: WhatsAppSimulatorProps) {
   const [search, setSearch] = useState("");
   const [messages, setMessages] = useState<MessageItem[]>([]);
@@ -102,27 +104,29 @@ export function WhatsAppSimulator({
           <div className="flex items-center gap-2">
             <Smartphone className="h-4 w-4 text-emerald-400" />
             <span className="text-xs font-semibold uppercase tracking-wider text-emerald-400">
-              Retailer WhatsApp Simulator
+              {isMetaMode ? "Live Meta WhatsApp Feed" : "Retailer WhatsApp Simulator"}
             </span>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              const next = !newPhoneMode;
-              setNewPhoneMode(next);
-              if (next) {
-                const fresh = `+9198${String(Math.floor(10000000 + Math.random() * 89999999))}`;
-                setCustomPhone(fresh);
-                onSelectPhone(fresh);
-              } else if (retailers[0]) {
-                onSelectPhone(retailers[0].phone);
-              }
-            }}
-            className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-emerald-500/60 hover:text-emerald-300 transition"
-          >
-            <UserPlus className="h-3.5 w-3.5" />
-            {newPhoneMode ? "Use Seeded Retailer" : "Test New Onboarding"}
-          </button>
+          {!isMetaMode && (
+            <button
+              type="button"
+              onClick={() => {
+                const next = !newPhoneMode;
+                setNewPhoneMode(next);
+                if (next) {
+                  const fresh = `+9198${String(Math.floor(10000000 + Math.random() * 89999999))}`;
+                  setCustomPhone(fresh);
+                  onSelectPhone(fresh);
+                } else if (retailers[0]) {
+                  onSelectPhone(retailers[0].phone);
+                }
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-emerald-500/60 hover:text-emerald-300 transition"
+            >
+              <UserPlus className="h-3.5 w-3.5" />
+              {newPhoneMode ? "Use Seeded Retailer" : "Test New Onboarding"}
+            </button>
+          )}
         </div>
 
         {newPhoneMode ? (
@@ -256,14 +260,16 @@ export function WhatsAppSimulator({
                         alt={`UPI QR ${orderNum ?? ""}`}
                         className="mx-auto h-32 w-32 rounded border border-slate-200"
                       />
-                      <button
-                        type="button"
-                        disabled={sending}
-                        onClick={() => void sendMessage(generateDemoUtr())}
-                        className="mt-2 w-full rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-500 transition disabled:opacity-50"
-                      >
-                        Simulate Scan & Send UTR
-                      </button>
+                      {!isMetaMode && (
+                        <button
+                          type="button"
+                          disabled={sending}
+                          onClick={() => void sendMessage(generateDemoUtr())}
+                          className="mt-2 w-full rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-500 transition disabled:opacity-50"
+                        >
+                          Simulate Scan & Send UTR
+                        </button>
+                      )}
                     </div>
                   )}
 
@@ -278,62 +284,68 @@ export function WhatsAppSimulator({
         <div ref={bottomRef} />
       </div>
 
-      {/* Quick Action Pills & Voice-Note Simulator */}
-      <div className="border-t border-slate-800 bg-slate-950/90 px-3 py-2 space-y-2">
-        <div className="flex flex-wrap gap-1.5">
-          {QUICK_CHIPS.map((chip) => (
-            <button
-              key={chip}
-              type="button"
-              disabled={sending}
-              onClick={() => void sendMessage(chip)}
-              className="rounded-full border border-slate-700 bg-slate-900 px-2.5 py-0.5 text-[11px] text-slate-200 hover:border-emerald-500/60 hover:text-emerald-300 transition disabled:opacity-50"
-            >
-              {chip}
-            </button>
-          ))}
+      {/* Quick Action Pills & Input (Dev Simulator Mode) vs Live Meta Read-Only Footer */}
+      {isMetaMode ? (
+        <div className="border-t border-slate-800 bg-slate-950/90 px-4 py-2.5 text-[11px] text-slate-400">
+          Live Meta Cloud API active — retailers interact directly on WhatsApp; incoming & outgoing messages stream here in real time.
         </div>
+      ) : (
+        <div className="border-t border-slate-800 bg-slate-950/90 px-3 py-2 space-y-2">
+          <div className="flex flex-wrap gap-1.5">
+            {QUICK_CHIPS.map((chip) => (
+              <button
+                key={chip}
+                type="button"
+                disabled={sending}
+                onClick={() => void sendMessage(chip)}
+                className="rounded-full border border-slate-700 bg-slate-900 px-2.5 py-0.5 text-[11px] text-slate-200 hover:border-emerald-500/60 hover:text-emerald-300 transition disabled:opacity-50"
+              >
+                {chip}
+              </button>
+            ))}
+          </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="inline-flex items-center gap-1 text-[10px] font-medium text-emerald-400">
-            <Sparkles className="h-3 w-3" /> Voice-Note STT:
-          </span>
-          {VOICE_PRESETS.map((preset) => (
-            <button
-              key={preset.transcript}
-              type="button"
-              disabled={sending}
-              onClick={() => void sendMessage(preset.transcript, "audio", preset.transcript)}
-              className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] text-emerald-300 hover:bg-emerald-500/20 transition disabled:opacity-50"
-            >
-              {preset.label}
-            </button>
-          ))}
-        </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="inline-flex items-center gap-1 text-[10px] font-medium text-emerald-400">
+              <Sparkles className="h-3 w-3" /> Voice-Note STT:
+            </span>
+            {VOICE_PRESETS.map((preset) => (
+              <button
+                key={preset.transcript}
+                type="button"
+                disabled={sending}
+                onClick={() => void sendMessage(preset.transcript, "audio", preset.transcript)}
+                className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] text-emerald-300 hover:bg-emerald-500/20 transition disabled:opacity-50"
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
 
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void sendMessage(input);
-          }}
-          className="flex items-center gap-2"
-        >
-          <input
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            placeholder="Type Hindi / Hinglish / UTR (e.g. 'DAP ka rate' or '20')..."
-            className="flex-1 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
-          />
-          <button
-            type="submit"
-            disabled={sending || !input.trim()}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500 transition disabled:opacity-40"
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void sendMessage(input);
+            }}
+            className="flex items-center gap-2"
           >
-            <Send className="h-3.5 w-3.5" />
-            Send
-          </button>
-        </form>
-      </div>
+            <input
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              placeholder="Type Hindi / Hinglish / UTR (e.g. 'DAP ka rate' or '20')..."
+              className="flex-1 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={sending || !input.trim()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500 transition disabled:opacity-40"
+            >
+              <Send className="h-3.5 w-3.5" />
+              Send
+            </button>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

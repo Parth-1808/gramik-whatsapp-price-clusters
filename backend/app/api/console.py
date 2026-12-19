@@ -369,7 +369,8 @@ def verify_utr_payment(
     conv = db.scalar(select(Conversation).where(Conversation.retailer_id == retailer.id))
     if conv is not None:
         if req.approved:
-            conv.state = "IDLE"
+            conv.state = "HUMAN_HANDOVER"
+            conv.handover_reason = f"utr_verified:{txn.utr_number or order.order_number}"
         else:
             conv.state = "AWAITING_UTR"
         conv.updated_at = now

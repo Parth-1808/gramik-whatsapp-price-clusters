@@ -13,6 +13,7 @@ from app.db.models import Cluster, Location, PriceAlertLog, PriceRun, Product, R
 from app.schemas.api import CsvIngestRequest, PriceRunOut, TriggerPriceRunRequest
 from app.services.alerts import AlertService
 from app.services.clustering import ClusteringService
+from app.services.locks import pipeline_lock
 from app.services.price_feed import PriceFeedService
 from app.services.transport import realtime_hub
 
@@ -67,31 +68,32 @@ def trigger_price_run(
     service = PriceFeedService()
     cluster_service = ClusteringService()
 
-    quotes = service.generate_simulated_quotes(
-        db=db,
-        shock_district=req.shock_district,
-        shock_group=req.shock_group,
-        shock_pct=req.shock_pct,
-    )
-    if not quotes:
-        raise HTTPException(status_code=400, detail="No products or locations found. Run seed script first.")
-
-    result = service.ingest_batch(
-        db=db,
-        quotes=quotes,
-        source="manual_trigger",
-        idempotency_key=req.idempotency_key,
-    )
-    cluster_summary = None
-    alert_summary = None
-    if not result.duplicate_skipped:
-        cluster_summary = cluster_service.recompute(db, run_id=result.run_id)
-        alert_summary = AlertService().dispatch_for_run(
-            db,
-            run_id=result.run_id,
-            candidate_cluster_ids=cluster_summary.changed_cluster_ids or None,
-            ignore_cooldown=req.ignore_alert_cooldown,
+    with pipeline_lock:
+        quotes = service.generate_simulated_quotes(
+            db=db,
+            shock_district=req.shock_district,
+            shock_group=req.shock_group,
+            shock_pct=req.shock_pct,
         )
+        if not quotes:
+            raise HTTPException(status_code=400, detail="No products or locations found. Run seed script first.")
+
+        result = service.ingest_batch(
+            db=db,
+            quotes=quotes,
+            source="manual_trigger",
+            idempotency_key=req.idempotency_key,
+        )
+        cluster_summary = None
+        alert_summary = None
+        if not result.duplicate_skipped:
+            cluster_summary = cluster_service.recompute(db, run_id=result.run_id)
+            alert_summary = AlertService().dispatch_for_run(
+                db,
+                run_id=result.run_id,
+                candidate_cluster_ids=cluster_summary.changed_cluster_ids or None,
+                ignore_cooldown=req.ignore_alert_cooldown,
+            )
         realtime_hub.broadcast_sync(
             "cluster_updated",
             {
@@ -167,37 +169,38 @@ def ingest_live_price_ticks(
             raise HTTPException(status_code=400, detail="Each live tick must identify a valid SKU and location/district.")
         resolved.append((sku_id, location_id, Decimal(str(item.price)), item.event_ts))
 
-    feed_service = PriceFeedService()
-    tick_result = feed_service.ingest_live_ticks(
-        db=db,
-        ticks=resolved,
-        source=payload.source,
-        event_key=payload.event_key,
-    )
-
-    cluster_summary = None
-    alert_summary = None
-    if tick_result.run_id is not None and tick_result.affected_groups:
-        cluster_summary = ClusteringService().recompute(
+    with pipeline_lock:
+        feed_service = PriceFeedService()
+        tick_result = feed_service.ingest_live_ticks(
             db=db,
-            run_id=tick_result.run_id,
-            comparable_groups=tick_result.affected_groups,
+            ticks=resolved,
+            source=payload.source,
+            event_key=payload.event_key,
         )
-        alert_summary = AlertService().dispatch_for_run(
-            db,
-            run_id=tick_result.run_id,
-            candidate_cluster_ids=cluster_summary.changed_cluster_ids or None,
-        )
-        realtime_hub.broadcast_sync(
-            "cluster_updated",
-            {
-                "run_id": tick_result.run_id,
-                "scoped_groups": tick_result.affected_groups,
-                "active_clusters": cluster_summary.active_clusters,
-                "range_changed": cluster_summary.range_changed_count,
-                "member_moved": cluster_summary.member_moved_count,
-            },
-        )
+
+        cluster_summary = None
+        alert_summary = None
+        if tick_result.run_id is not None and tick_result.affected_groups:
+            cluster_summary = ClusteringService().recompute(
+                db=db,
+                run_id=tick_result.run_id,
+                comparable_groups=tick_result.affected_groups,
+            )
+            alert_summary = AlertService().dispatch_for_run(
+                db,
+                run_id=tick_result.run_id,
+                candidate_cluster_ids=cluster_summary.changed_cluster_ids or None,
+            )
+            realtime_hub.broadcast_sync(
+                "cluster_updated",
+                {
+                    "run_id": tick_result.run_id,
+                    "scoped_groups": tick_result.affected_groups,
+                    "active_clusters": cluster_summary.active_clusters,
+                    "range_changed": cluster_summary.range_changed_count,
+                    "member_moved": cluster_summary.member_moved_count,
+                },
+            )
 
     realtime_hub.broadcast_sync(
         "live_tick_applied",
