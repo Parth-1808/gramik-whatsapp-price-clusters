@@ -69,6 +69,13 @@ def get_db() -> Generator[Session, None, None]:
         db.close()
 
 
+def init_db(target_engine: Engine | None = None) -> None:
+    """Create all schema tables if they do not exist (used for local dev & tests)."""
+    import app.db.models  # noqa: F401
+
+    Base.metadata.create_all(bind=target_engine or engine)
+
+
 def check_db_health() -> dict[str, Any]:
     """Verify database connectivity and return dialect metadata."""
     with engine.connect() as conn:

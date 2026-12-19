@@ -23,5 +23,6 @@ rapidfuzz>=3.10.0
 # Scheduling
 APScheduler>=3.10.4
 
-# Testing
+# Testing & QR
 pytest>=8.3.0
+qrcode>=8.0
