@@ -320,3 +320,34 @@ def test_meta_cloud_api_png_qr_upload_audio_download_and_simulator_gate(
             for m, _, p in recorded_calls
             if m == "POST"
         )
+
+
+def test_vercel_cron_endpoint_security_and_idempotency(db_session: Session) -> None:
+    """Verify POST /api/runs/cron enforces CRON_SECRET and runs idempotently within the slot."""
+    seed_all(db_session)
+    cron_settings = Settings(
+        app_env="test",
+        auto_start_scheduler=False,
+        cron_secret="super_secret_cron_token_1234",
+    )
+    app = create_app(custom_settings=cron_settings)
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[get_settings] = lambda: cron_settings
+
+    with TestClient(app) as client:
+        unauth = client.post("/api/runs/cron")
+        assert unauth.status_code == 401
+
+        ok1 = client.post(
+            "/api/runs/cron",
+            headers={"Authorization": "Bearer super_secret_cron_token_1234"},
+        )
+        assert ok1.status_code == 200
+        assert ok1.json()["duplicate_skipped"] is False
+
+        ok2 = client.post(
+            "/api/runs/cron",
+            headers={"Authorization": "Bearer super_secret_cron_token_1234"},
+        )
+        assert ok2.status_code == 200
+        assert ok2.json()["duplicate_skipped"] is True

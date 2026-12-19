@@ -16,6 +16,7 @@ import { AgentConsole } from "./components/AgentConsole";
 import { ClustersRoutingOps } from "./components/ClustersRoutingOps";
 import { WhatsAppSimulator } from "./components/WhatsAppSimulator";
 import { api } from "./lib/api";
+import { supabase } from "./lib/supabase";
 import type { RetailerItem, WhatsAppConfigStatus } from "./types";
 
 type ViewMode = "split" | "whatsapp" | "console" | "ops";
@@ -93,6 +94,27 @@ export default function App() {
     return () => {
       closed = true;
       socket?.close();
+    };
+  }, []);
+
+  // Serverless-safe fallback polling when WebSockets are disconnected, plus optional Supabase Realtime.
+  useEffect(() => {
+    if (wsConnected) return;
+    const timer = window.setInterval(bumpRefresh, 5000);
+    return () => window.clearInterval(timer);
+  }, [wsConnected]);
+
+  useEffect(() => {
+    const client = supabase;
+    if (!client) return;
+    const channel = client
+      .channel("gramik-live-db")
+      .on("postgres_changes", { event: "*", schema: "public", table: "message" }, () => bumpRefresh())
+      .on("postgres_changes", { event: "*", schema: "public", table: "cluster" }, () => bumpRefresh())
+      .on("postgres_changes", { event: "*", schema: "public", table: "price_run" }, () => bumpRefresh())
+      .subscribe();
+    return () => {
+      void client.removeChannel(channel);
     };
   }, []);
 

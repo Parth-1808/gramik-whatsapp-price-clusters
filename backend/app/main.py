@@ -117,7 +117,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         realtime_hub.bind_loop(asyncio.get_running_loop())
 
         scheduler: BackgroundScheduler | None = None
-        if cfg.auto_start_scheduler and cfg.app_env != "test":
+        if cfg.auto_start_scheduler and cfg.app_env != "test" and not cfg.is_serverless:
             scheduler = BackgroundScheduler()
             scheduler.add_job(
                 _scheduled_price_feed_job,

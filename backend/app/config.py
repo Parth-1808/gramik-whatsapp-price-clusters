@@ -1,3 +1,4 @@
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -42,6 +43,7 @@ class Settings(BaseSettings):
     feed_interval_seconds: int = Field(default=90, ge=10)
     live_tick_interval_seconds: int = Field(default=15, ge=3)
     auto_start_scheduler: bool = True
+    cron_secret: str = ""
     max_cluster_spread_pct: float = Field(default=3.5, gt=0.1, le=50.0)
     price_weight_alpha: float = Field(default=0.70, ge=0.0, le=1.0)
     alert_threshold_pct: float = Field(default=2.0, ge=0.1, le=50.0)
@@ -79,6 +81,11 @@ class Settings(BaseSettings):
     def is_postgres(self) -> bool:
         """Return True when backed by PostgreSQL / Supabase."""
         return self.database_url.startswith("postgresql")
+
+    @property
+    def is_serverless(self) -> bool:
+        """Detect serverless deployment (Vercel) where long-lived schedulers are replaced by cron."""
+        return os.getenv("VERCEL") == "1"
 
     @property
     def is_supabase_pooler(self) -> bool:

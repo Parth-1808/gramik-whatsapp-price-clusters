@@ -396,7 +396,14 @@ export function ClustersRoutingOps({ refreshSignal, onDataMutated }: ClustersRou
                   <g key={loc.id}>
                     <circle cx={pt.x} cy={pt.y} r="7" fill="#10b981" fillOpacity="0.2" stroke="#10b981" strokeWidth="1.5" />
                     <circle cx={pt.x} cy={pt.y} r="3" fill="#10b981" />
-                    <text x={pt.x} y={pt.y - 11} textAnchor="middle" fontSize="9.5" fill="#cbd5e1" fontWeight="600">
+                    <text
+                      x={pt.x}
+                      y={loc.district === "Barabanki" ? pt.y + 18 : pt.y - 11}
+                      textAnchor="middle"
+                      fontSize="9.5"
+                      fill="#cbd5e1"
+                      fontWeight="600"
+                    >
                       {loc.district} Hub
                     </text>
                   </g>

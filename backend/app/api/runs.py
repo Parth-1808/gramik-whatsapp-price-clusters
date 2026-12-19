@@ -3,18 +3,19 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import Decimal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.config import Settings, get_settings
 from app.db.base import get_db
 from app.db.models import Cluster, Location, PriceAlertLog, PriceRun, Product, Retailer
 from app.schemas.api import CsvIngestRequest, PriceRunOut, TriggerPriceRunRequest
 from app.services.alerts import AlertService
 from app.services.clustering import ClusteringService
 from app.services.locks import pipeline_lock
-from app.services.price_feed import PriceFeedService
+from app.services.price_feed import PriceFeedService, compute_hourly_slot_key
 from app.services.transport import realtime_hub
 
 router = APIRouter(prefix="/api/runs", tags=["price-runs"])
@@ -290,6 +291,49 @@ def upload_csv_prices(
         "rows_changed": result.rows_changed,
         "duplicate_skipped": result.duplicate_skipped,
         "idempotency_key": result.idempotency_key,
+    }
+
+
+@router.post("/cron")
+def run_scheduled_cron_price_feed(
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    """Vercel Schedule / external cron entrypoint secured by CRON_SECRET."""
+    if settings.cron_secret:
+        if authorization != f"Bearer {settings.cron_secret}":
+            raise HTTPException(status_code=401, detail="Unauthorized cron invocation")
+    elif settings.is_serverless:
+        raise HTTPException(status_code=401, detail="CRON_SECRET must be set in serverless deployments")
+
+    with pipeline_lock:
+        service = PriceFeedService()
+        quotes = service.generate_simulated_quotes(db=db)
+        if not quotes:
+            return {"status": "skipped", "reason": "empty_catalog"}
+        result = service.ingest_batch(
+            db=db,
+            quotes=quotes,
+            source="vercel_cron",
+            idempotency_key=compute_hourly_slot_key(prefix="cron"),
+        )
+        cluster_summary = None
+        alert_summary = None
+        if not result.duplicate_skipped:
+            cluster_summary = ClusteringService().recompute(db, run_id=result.run_id)
+            alert_summary = AlertService(settings=settings).dispatch_for_run(
+                db,
+                run_id=result.run_id,
+                candidate_cluster_ids=cluster_summary.changed_cluster_ids or None,
+            )
+    return {
+        "status": "ok",
+        "run_id": result.run_id,
+        "rows_in": result.rows_in,
+        "rows_changed": result.rows_changed,
+        "duplicate_skipped": result.duplicate_skipped,
+        "alerts_sent": alert_summary.alerts_sent if alert_summary else 0,
     }
 
 
