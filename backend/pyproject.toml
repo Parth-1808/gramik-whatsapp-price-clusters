@@ -1,0 +1,15 @@
+[project]
+name = "gramik-price-clusters"
+version = "0.1.0"
+description = "WhatsApp Price Clusters for B2B Agri-Input Trading (Gramik Round 2 Assignment)"
+readme = "../README.md"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-v --tb=short"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
