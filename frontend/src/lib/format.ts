@@ -13,6 +13,10 @@ export function humanizeGroup(code: string): string {
 
 export function humanizeHandoverReason(reason: string | null | undefined): string | null {
   if (!reason) return null;
+  const raw = reason.trim();
+  if (raw.toLowerCase().startsWith("order_approval:")) {
+    return `Approve ${raw.split(":", 2)[1]}`;
+  }
   const map: Record<string, string> = {
     retailer_requested_agent: "Asked for agent",
     replied_to_price_alert: "Replied to alert",
@@ -20,7 +24,7 @@ export function humanizeHandoverReason(reason: string | null | undefined): strin
     idle_option_3: "Asked for agent",
     bot_unable_to_answer: "Bot fallback",
   };
-  return map[reason.trim().toLowerCase()] ?? reason.replace(/_/g, " ");
+  return map[raw.toLowerCase()] ?? raw.replace(/_/g, " ");
 }
 
 export function humanizeSource(source: string): string {

@@ -3,11 +3,17 @@ import type {
   AlertLogItem,
   ClusterChangeItem,
   ClusterItem,
+  ClusterRetailerItem,
+  DeliveryRouteItem,
   LocationItem,
   MessageItem,
+  PriceHistoryPoint,
   PriceRunItem,
+  ProductPriceItem,
   QueueItem,
+  QueueTrendPoint,
   RetailerItem,
+  SimulatorSendResponse,
   WhatsAppConfigStatus,
 } from "../types";
 
@@ -26,10 +32,23 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getWhatsAppConfig: () => apiJson<WhatsAppConfigStatus>("/api/whatsapp/config"),
   getLocations: () => apiJson<LocationItem[]>("/api/catalog/locations"),
+  getCurrentPrices: (district?: string) => {
+    const q = district ? `?district=${encodeURIComponent(district)}` : "";
+    return apiJson<ProductPriceItem[]>(`/api/catalog/prices/current${q}`);
+  },
+  getPriceHistory: (skuId: number, locationId: number, limit = 30) =>
+    apiJson<PriceHistoryPoint[]>(
+      `/api/catalog/prices/history?sku_id=${skuId}&location_id=${locationId}&limit=${limit}`
+    ),
   getClusters: () => apiJson<ClusterItem[]>("/api/clusters"),
-  getClusterChanges: (limit = 40) => apiJson<ClusterChangeItem[]>(`/api/clusters/changes?limit=${limit}`),
-  getRuns: (limit = 20) => apiJson<PriceRunItem[]>(`/api/runs?limit=${limit}`),
-  getAlerts: (limit = 40) => apiJson<AlertLogItem[]>(`/api/runs/alerts?limit=${limit}`),
+  getClusterTrend: (clusterId: number, limit = 30) =>
+    apiJson<QueueTrendPoint[]>(`/api/clusters/${clusterId}/trend?limit=${limit}`),
+  getClusterRetailers: (clusterId: number) =>
+    apiJson<ClusterRetailerItem[]>(`/api/clusters/${clusterId}/retailers`),
+  getClusterChanges: (limit = 50) =>
+    apiJson<ClusterChangeItem[]>(`/api/clusters/changes?limit=${limit}`),
+  getRuns: (limit = 24) => apiJson<PriceRunItem[]>(`/api/runs?limit=${limit}`),
+  getAlerts: (limit = 60) => apiJson<AlertLogItem[]>(`/api/runs/alerts?limit=${limit}`),
   triggerPriceRun: (body?: {
     shock_district?: string;
     shock_group?: string;
@@ -41,7 +60,7 @@ export const api = {
       rows_changed: number;
       duplicate_skipped: boolean;
       clustering?: { active_clusters: number; member_moved_count: number; created_count: number } | null;
-      alerts?: { alerts_sent: number; clusters_triggered: number } | null;
+      alerts?: { alerts_sent: number; clusters_triggered: number; alerted_retailer_ids?: number[] } | null;
     }>("/api/runs/trigger", {
       method: "POST",
       body: JSON.stringify(body ?? {}),
@@ -62,10 +81,7 @@ export const api = {
   getRetailerMessages: (retailerId: number) =>
     apiJson<MessageItem[]>(`/api/retailers/${retailerId}/messages`),
   sendSimulatorWhatsApp: (payload: { phone: string; body: string; profile_name?: string }) =>
-    apiJson<{
-      processed: number;
-      replies: Array<{ retailer_id: number; state: string; body: string; msg_type: string }>;
-    }>("/api/simulator/whatsapp", {
+    apiJson<SimulatorSendResponse>("/api/simulator/whatsapp", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
@@ -76,13 +92,38 @@ export const api = {
     return apiJson<QueueItem[]>(`/api/console/queue?${q.toString()}`);
   },
   sendAgentReply: (conversationId: number, agentId: number, body: string) =>
-    apiJson<{ status: string; body: string }>(`/api/console/chats/${conversationId}/reply`, {
+    apiJson<{ status: string; message_id: number; wa_message_id: string; body: string; timestamp: string }>(
+      `/api/console/chats/${conversationId}/reply`,
+      {
+        method: "POST",
+        body: JSON.stringify({ agent_id: agentId, body }),
+      }
+    ),
+  decideOrder: (orderId: number, agentId: number, approved: boolean, note = "") =>
+    apiJson<{
+      order_id: number;
+      order_number: string;
+      status: string;
+      route_code: string | null;
+      stop_sequence: number | null;
+      eta_window: string | null;
+      body: string;
+      message_id: number | null;
+      wa_message_id: string | null;
+      timestamp: string;
+    }>(`/api/console/orders/${orderId}/decision`, {
       method: "POST",
-      body: JSON.stringify({ agent_id: agentId, body }),
+      body: JSON.stringify({ agent_id: agentId, approved, note }),
     }),
   resolveChat: (conversationId: number) =>
     apiJson<{ status: string }>(`/api/console/chats/${conversationId}/resolve`, {
       method: "POST",
+    }),
+  getRoutes: () => apiJson<DeliveryRouteItem[]>("/api/routes"),
+  updateRouteStatus: (routeId: number, status: "planned" | "in_transit" | "completed") =>
+    apiJson<{ id: number; route_code: string; status: string }>(`/api/routes/${routeId}/status`, {
+      method: "POST",
+      body: JSON.stringify({ status }),
     }),
 };
 

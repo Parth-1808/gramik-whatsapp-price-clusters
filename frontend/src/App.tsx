@@ -1,70 +1,181 @@
-import { useEffect, useState } from "react";
-import { AlertTriangle, CheckCircle2, Columns2, Headphones, Layers, Loader2, Play, Sprout, X, Zap } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { AlertTriangle, CheckCircle2, Columns2, Layers, Loader2, Play, Sprout, X, Zap } from "lucide-react";
 import { AgentConsole } from "./components/AgentConsole";
-import { ClustersOps } from "./components/ClustersOps";
+import { ClustersOps, type OpsTab } from "./components/ClustersOps";
 import { WhatsAppSimulator } from "./components/WhatsAppSimulator";
 import { api } from "./lib/api";
 import { parseErrorMessage } from "./lib/format";
-import type { AgentItem, QueueItem, RetailerItem, WhatsAppConfigStatus } from "./types";
+import type {
+  AgentItem,
+  AlertLogItem,
+  ClusterChangeItem,
+  ClusterItem,
+  DeliveryRouteItem,
+  MessageItem,
+  PriceRunItem,
+  QueueItem,
+  RetailerItem,
+  SimulatorSendResponse,
+  WhatsAppConfigStatus,
+} from "./types";
 
-type ViewMode = "split" | "console" | "ops";
+type ViewMode = "split" | "ops";
+
+interface ToastState {
+  msg: string;
+  isError?: boolean;
+  actionLabel?: string;
+  onAction?: () => void;
+}
 
 export default function App() {
   const [view, setView] = useState<ViewMode>("split");
+  const [opsTab, setOpsTab] = useState<OpsTab>("clusters");
+  const [selectedClusterRequest, setSelectedClusterRequest] = useState<{
+    clusterId: number;
+    skuId?: number;
+    locationId?: number;
+  } | null>(null);
+
+  // Centralized cached state (switching views is 0ms, zero blank reloads!)
+  const [waConfig, setWaConfig] = useState<WhatsAppConfigStatus | null>(null);
   const [retailers, setRetailers] = useState<RetailerItem[]>([]);
   const [selectedPhone, setSelectedPhone] = useState("+919795000000");
-  const [refreshSignal, setRefreshSignal] = useState(0);
-  const [wsConnected, setWsConnected] = useState(false);
-  const [toast, setToast] = useState<{ msg: string; isError?: boolean } | null>(null);
-  const [runningJob, setRunningJob] = useState(false);
-  const [waConfig, setWaConfig] = useState<WhatsAppConfigStatus | null>(null);
+  const [messagesByPhone, setMessagesByPhone] = useState<Record<string, MessageItem[]>>({});
+  const [messagesLoading, setMessagesLoading] = useState(false);
+  const [messagesError, setMessagesError] = useState<string | null>(null);
+
   const [agents, setAgents] = useState<AgentItem[]>([]);
   const [queue, setQueue] = useState<QueueItem[]>([]);
   const [consoleLoading, setConsoleLoading] = useState(true);
   const [consoleError, setConsoleError] = useState<string | null>(null);
 
-  const isMetaMode = waConfig?.mode === "meta";
-  const waitingCount = queue.filter((q) => q.state === "HUMAN_HANDOVER").length;
-  const bumpRefresh = () => setRefreshSignal((n) => n + 1);
+  const [clusters, setClusters] = useState<ClusterItem[]>([]);
+  const [changes, setChanges] = useState<ClusterChangeItem[]>([]);
+  const [runs, setRuns] = useState<PriceRunItem[]>([]);
+  const [alerts, setAlerts] = useState<AlertLogItem[]>([]);
+  const [routes, setRoutes] = useState<DeliveryRouteItem[]>([]);
+  const [opsLoading, setOpsLoading] = useState(true);
+  const [opsError, setOpsError] = useState<string | null>(null);
+  const [alertedRetailerIds, setAlertedRetailerIds] = useState<Set<number>>(new Set());
 
-  const showToast = (msg: string, isError = false) => {
-    setToast({ msg, isError });
+  const [wsStatus, setWsStatus] = useState<"connecting" | "live" | "polling">("connecting");
+  const [syncing, setSyncing] = useState(false);
+  const [runningJob, setRunningJob] = useState(false);
+  const [toast, setToast] = useState<ToastState | null>(null);
+
+  const selectedPhoneRef = useRef(selectedPhone);
+  selectedPhoneRef.current = selectedPhone;
+  const retailersRef = useRef(retailers);
+  retailersRef.current = retailers;
+
+  const inflightDesk = useRef(false);
+  const inflightOps = useRef(false);
+  const inflightMsg = useRef<Set<string>>(new Set());
+  const debounceTimer = useRef<number | null>(null);
+
+  const showToast = useCallback((next: ToastState) => {
+    setToast(next);
     window.setTimeout(() => {
-      setToast((curr) => (curr?.msg === msg ? null : curr));
-    }, 4500);
-  };
-
-  useEffect(() => {
-    void api.getWhatsAppConfig().then(setWaConfig).catch(() => {});
+      setToast((curr) => (curr?.msg === next.msg ? null : curr));
+    }, 6000);
   }, []);
 
-  useEffect(() => {
-    let active = true;
-    void Promise.allSettled([api.getRetailers("", 100), api.getAgents(), api.getQueue(null, true)]).then(
-      ([retRes, agentsRes, queueRes]) => {
-        if (!active) return;
-        if (retRes.status === "fulfilled") {
-          const list = retRes.value;
-          setRetailers(list);
-          if (list.length > 0 && !list.some((r) => r.phone === selectedPhone)) {
-            setSelectedPhone(list[0].phone);
-          }
-        }
-        if (agentsRes.status === "fulfilled") setAgents(agentsRes.value);
-        if (queueRes.status === "fulfilled") {
-          setQueue(queueRes.value);
-          setConsoleError(null);
-        } else {
-          setConsoleError(parseErrorMessage(queueRes.reason, "Could not load Agent Desk queue."));
-        }
-        setConsoleLoading(false);
+  const refreshRetailers = useCallback(async () => {
+    try {
+      const list = await api.getRetailers("", 100);
+      setRetailers(list);
+      if (list.length > 0 && !list.some((r) => r.phone === selectedPhoneRef.current)) {
+        setSelectedPhone(list[0].phone);
       }
-    );
-    return () => {
-      active = false;
-    };
-  }, [refreshSignal]);
+    } catch {
+      // ignore transient errors; existing cache stays visible
+    }
+  }, []);
 
+  const refreshDesk = useCallback(async () => {
+    if (inflightDesk.current) return;
+    inflightDesk.current = true;
+    setSyncing(true);
+    try {
+      const [agentsData, queueData] = await Promise.all([api.getAgents(), api.getQueue(null, true)]);
+      setAgents(agentsData);
+      setQueue(queueData);
+      setConsoleError(null);
+    } catch (err) {
+      setConsoleError(parseErrorMessage(err, "Could not load Agent Desk."));
+    } finally {
+      setConsoleLoading(false);
+      setSyncing(false);
+      inflightDesk.current = false;
+    }
+  }, []);
+
+  const refreshOps = useCallback(async () => {
+    if (inflightOps.current) return;
+    inflightOps.current = true;
+    setSyncing(true);
+    try {
+      const [c, ch, r, al, rt] = await Promise.all([
+        api.getClusters(),
+        api.getClusterChanges(50),
+        api.getRuns(24),
+        api.getAlerts(60),
+        api.getRoutes(),
+      ]);
+      setClusters(c);
+      setChanges(ch);
+      setRuns(r);
+      setAlerts(al);
+      setRoutes(rt);
+      setOpsError(null);
+    } catch (err) {
+      setOpsError(parseErrorMessage(err, "Could not load clusters & feed data."));
+    } finally {
+      setOpsLoading(false);
+      setSyncing(false);
+      inflightOps.current = false;
+    }
+  }, []);
+
+  const loadMessagesForPhone = useCallback(async (phone: string, showSpinner = false) => {
+    const retailer = retailersRef.current.find((r) => r.phone === phone);
+    if (!retailer) {
+      setMessagesByPhone((prev) => (prev[phone] ? prev : { ...prev, [phone]: [] }));
+      return;
+    }
+    if (inflightMsg.current.has(phone)) return;
+    inflightMsg.current.add(phone);
+    if (showSpinner) setMessagesLoading(true);
+    try {
+      const data = await api.getRetailerMessages(retailer.id);
+      setMessagesByPhone((prev) => ({ ...prev, [phone]: data }));
+      setMessagesError(null);
+    } catch (err) {
+      setMessagesError(parseErrorMessage(err, "Could not load chat history."));
+    } finally {
+      if (showSpinner) setMessagesLoading(false);
+      inflightMsg.current.delete(phone);
+    }
+  }, []);
+
+  // Wave 1: essential startup data for Live Demo (fast first paint)
+  useEffect(() => {
+    void api.getWhatsAppConfig().then(setWaConfig).catch(() => {});
+    void Promise.all([refreshRetailers(), refreshDesk()]).then(() => {
+      // Wave 2: warm Clusters & Feed cache right after first paint so tab switching is instant
+      void refreshOps();
+    });
+  }, [refreshRetailers, refreshDesk, refreshOps]);
+
+  // Fetch messages when selected phone changes (cached instantly if already loaded)
+  useEffect(() => {
+    if (!retailers.length) return;
+    const hasCache = Boolean(messagesByPhone[selectedPhone]?.length);
+    void loadMessagesForPhone(selectedPhone, !hasCache);
+  }, [selectedPhone, retailers.length, loadMessagesForPhone]);
+
+  // Debounced, event-scoped WebSocket updates (zero request storms!)
   useEffect(() => {
     const protocol = window.location.protocol === "https:" ? "wss" : "ws";
     const wsUrl = `${protocol}://${window.location.host}/ws/live`;
@@ -73,31 +184,59 @@ export default function App() {
     let everOpened = false;
     let failures = 0;
 
+    const schedule = (fn: () => void) => {
+      if (debounceTimer.current !== null) window.clearTimeout(debounceTimer.current);
+      debounceTimer.current = window.setTimeout(fn, 300);
+    };
+
     const connect = () => {
       if (closed) return;
       socket = new WebSocket(wsUrl);
       socket.onopen = () => {
         everOpened = true;
         failures = 0;
-        setWsConnected(true);
+        setWsStatus("live");
       };
       socket.onclose = () => {
-        setWsConnected(false);
-        failures += 1;
         if (closed) return;
-        // Stop retrying WS on serverless hosts (e.g. Vercel); 5s polling keeps data fresh.
+        failures += 1;
+        setWsStatus("polling");
         if (!everOpened && failures >= 2) return;
-        setTimeout(connect, everOpened ? 2500 : 4000);
+        window.setTimeout(connect, everOpened ? 3000 : 5000);
       };
       socket.onmessage = (evt) => {
-        bumpRefresh();
         try {
-          const data = JSON.parse(evt.data as string) as { type: string };
-          if (data.type === "alerts_dispatched") {
-            showToast("Price alerts dispatched to affected cluster retailers.");
+          const event = JSON.parse(evt.data as string) as { type: string; payload?: Record<string, unknown> };
+          if (event.type === "retailer_updated") {
+            schedule(() => {
+              void refreshRetailers();
+              void refreshOps();
+            });
+          } else if (event.type === "chat_updated" || event.type === "agent_queue_update") {
+            const eventPhone = typeof event.payload?.phone === "string" ? event.payload.phone : null;
+            schedule(() => {
+              void refreshDesk();
+              if (eventPhone && eventPhone === selectedPhoneRef.current) {
+                void loadMessagesForPhone(eventPhone, false);
+              }
+            });
+          } else if (event.type === "alerts_dispatched") {
+            const ids = Array.isArray(event.payload?.retailer_ids) ? (event.payload!.retailer_ids as number[]) : [];
+            if (ids.length > 0) setAlertedRetailerIds(new Set(ids));
+            schedule(() => {
+              void refreshOps();
+              void refreshDesk();
+              void loadMessagesForPhone(selectedPhoneRef.current, false);
+            });
+          } else if (event.type === "price_run_completed" || event.type === "route_updated") {
+            schedule(() => {
+              void refreshOps();
+              void refreshDesk();
+              void loadMessagesForPhone(selectedPhoneRef.current, false);
+            });
           }
         } catch {
-          // ignore malformed event payload
+          // ignore malformed WS frames
         }
       };
     };
@@ -105,15 +244,210 @@ export default function App() {
     connect();
     return () => {
       closed = true;
+      if (debounceTimer.current !== null) window.clearTimeout(debounceTimer.current);
       socket?.close();
     };
+  }, [refreshRetailers, refreshDesk, refreshOps, loadMessagesForPhone]);
+
+  // Gentle fallback polling ONLY when WS is unavailable (e.g. Vercel serverless)
+  useEffect(() => {
+    if (wsStatus === "live") return;
+    const timer = window.setInterval(() => {
+      void refreshDesk();
+      void refreshOps();
+    }, 12000);
+    return () => window.clearInterval(timer);
+  }, [wsStatus, refreshDesk, refreshOps]);
+
+  // Optimistic WhatsApp Simulator handlers (0ms perceived latency, zero extra GET!)
+  const handleOptimisticSend = useCallback((phone: string, tempMsg: MessageItem) => {
+    setMessagesByPhone((prev) => ({ ...prev, [phone]: [...(prev[phone] ?? []), tempMsg] }));
   }, []);
 
-  useEffect(() => {
-    if (wsConnected) return;
-    const timer = window.setInterval(bumpRefresh, 5000);
-    return () => window.clearInterval(timer);
-  }, [wsConnected]);
+  const handleSendCommitted = useCallback(
+    (phone: string, tempId: number, res: SimulatorSendResponse) => {
+      setMessagesByPhone((prev) => {
+        const cleaned = (prev[phone] ?? []).filter((m) => m.id !== tempId);
+        const added: MessageItem[] = [];
+        if (res.inbound_message) added.push(res.inbound_message);
+        if (Array.isArray(res.replies)) added.push(...res.replies);
+        return { ...prev, [phone]: [...cleaned, ...added] };
+      });
+      if (res.retailer) {
+        const updated = res.retailer;
+        setRetailers((prev) => {
+          const exists = prev.some((r) => r.id === updated.id);
+          return exists ? prev.map((r) => (r.id === updated.id ? updated : r)) : [updated, ...prev];
+        });
+      }
+      // Refresh desk & ops immediately when order/handover/cluster subscription changes
+      if (
+        res.conversation_state === "ORDER_APPROVAL" ||
+        res.conversation_state === "HUMAN_HANDOVER" ||
+        res.conversation_state === "IDLE" ||
+        res.conversation_state === "VIEWING_RATE"
+      ) {
+        void refreshDesk();
+      }
+      if (res.conversation_state === "VIEWING_RATE") {
+        void refreshOps();
+      }
+    },
+    [refreshDesk]
+  );
+
+  const handleSendFailed = useCallback((phone: string, tempId: number) => {
+    setMessagesByPhone((prev) => ({ ...prev, [phone]: (prev[phone] ?? []).filter((m) => m.id !== tempId) }));
+  }, []);
+
+  // Optimistic Agent Reply handlers
+  const handleOptimisticAgentReply = useCallback(
+    (conversationId: number, phone: string, _agentName: string, body: string, tempId: number) => {
+      const nowIso = new Date().toISOString();
+      setQueue((prev) =>
+        prev.map((q) =>
+          q.conversation_id === conversationId
+            ? {
+                ...q,
+                messages: [
+                  ...q.messages,
+                  { id: tempId, direction: "outbound_agent", msg_type: "text", body, timestamp: nowIso, pending: true },
+                ],
+              }
+            : q
+        )
+      );
+      setMessagesByPhone((prev) => ({
+        ...prev,
+        [phone]: [
+          ...(prev[phone] ?? []),
+          {
+            id: tempId,
+            conversation_id: conversationId,
+            retailer_id: 0,
+            agent_id: null,
+            state: "HUMAN_HANDOVER",
+            direction: "outbound_agent",
+            msg_type: "text",
+            body,
+            wa_message_id: `temp.${tempId}`,
+            metadata_json: {},
+            timestamp: nowIso,
+            pending: true,
+          },
+        ],
+      }));
+    },
+    []
+  );
+
+  const handleAgentReplyCommitted = useCallback(
+    (
+      conversationId: number,
+      phone: string,
+      tempId: number,
+      saved: { message_id: number; wa_message_id: string; body: string; timestamp: string }
+    ) => {
+      setQueue((prev) =>
+        prev.map((q) =>
+          q.conversation_id === conversationId
+            ? {
+                ...q,
+                messages: q.messages.map((m) =>
+                  m.id === tempId
+                    ? { id: saved.message_id, direction: "outbound_agent", msg_type: "text", body: saved.body, timestamp: saved.timestamp }
+                    : m
+                ),
+              }
+            : q
+        )
+      );
+      setMessagesByPhone((prev) => ({
+        ...prev,
+        [phone]: (prev[phone] ?? []).map((m) =>
+          m.id === tempId
+            ? { ...m, id: saved.message_id, wa_message_id: saved.wa_message_id, body: saved.body, timestamp: saved.timestamp, pending: false }
+            : m
+        ),
+      }));
+    },
+    []
+  );
+
+  const handleAgentReplyFailed = useCallback((conversationId: number, phone: string, tempId: number) => {
+    setQueue((prev) =>
+      prev.map((q) =>
+        q.conversation_id === conversationId ? { ...q, messages: q.messages.filter((m) => m.id !== tempId) } : q
+      )
+    );
+    setMessagesByPhone((prev) => ({ ...prev, [phone]: (prev[phone] ?? []).filter((m) => m.id !== tempId) }));
+  }, []);
+
+  const handleOrderDecided = useCallback(
+    (
+      conversationId: number,
+      phone: string,
+      _orderId: number,
+      status: string,
+      savedMsg: { message_id: number | null; wa_message_id: string | null; body: string; timestamp: string }
+    ) => {
+      setQueue((prev) => prev.filter((q) => q.conversation_id !== conversationId));
+      setMessagesByPhone((prev) => ({
+        ...prev,
+        [phone]: [
+          ...(prev[phone] ?? []),
+          {
+            id: savedMsg.message_id ?? Date.now(),
+            conversation_id: conversationId,
+            retailer_id: 0,
+            agent_id: null,
+            state: "IDLE",
+            direction: "outbound_agent",
+            msg_type: "text",
+            body: savedMsg.body,
+            wa_message_id: savedMsg.wa_message_id ?? `sim.${Date.now()}`,
+            metadata_json: { order_status: status },
+            timestamp: savedMsg.timestamp,
+          },
+        ],
+      }));
+      showToast({
+        msg:
+          status === "confirmed"
+            ? "Order approved, batched into a dispatch route & sent to WhatsApp."
+            : "Order rejected & retailer notified.",
+        actionLabel: status === "confirmed" ? "View Route →" : undefined,
+        onAction:
+          status === "confirmed"
+            ? () => {
+                setOpsTab("routes");
+                setView("ops");
+              }
+            : undefined,
+      });
+      void Promise.all([refreshDesk(), refreshOps()]);
+    },
+    [refreshDesk, showToast]
+  );
+
+  const handleResolved = useCallback(
+    (conversationId: number) => {
+      setQueue((prev) => prev.filter((q) => q.conversation_id !== conversationId));
+      void refreshDesk();
+    },
+    [refreshDesk]
+  );
+
+  const handleOpenRetailerChat = useCallback((phone: string) => {
+    setSelectedPhone(phone);
+    setView("split");
+  }, []);
+
+  const handleOpenCluster = useCallback((clusterId: number, skuId?: number, locationId?: number) => {
+    setOpsTab("clusters");
+    setSelectedClusterRequest({ clusterId, skuId, locationId });
+    setView("ops");
+  }, []);
 
   const handleRunFeed = async (shockDistrict?: string, shockPct?: number) => {
     setRunningJob(true);
@@ -124,32 +458,53 @@ export default function App() {
         shock_pct: shockPct ?? 0,
         ignore_alert_cooldown: Boolean(shockDistrict),
       });
-      bumpRefresh();
       const alertCount = res.alerts?.alerts_sent ?? 0;
       const movedCount = res.clustering?.member_moved_count ?? 0;
-      showToast(
-        `Run #${res.run_id}: ${res.rows_changed} updated${
+      const alertedIds = res.alerts?.alerted_retailer_ids ?? [];
+      if (alertedIds.length > 0) {
+        setAlertedRetailerIds(new Set(alertedIds));
+        const firstRet = retailersRef.current.find((r) => alertedIds.includes(r.id));
+        if (firstRet && shockDistrict) {
+          setSelectedPhone(firstRet.phone);
+          void loadMessagesForPhone(firstRet.phone, true);
+        }
+      }
+      await Promise.all([refreshOps(), refreshDesk()]);
+      if (alertedIds.length === 0) void loadMessagesForPhone(selectedPhoneRef.current, false);
+
+      showToast({
+        msg: `Run #${res.run_id}: ${res.rows_changed} updated${
           movedCount > 0 ? ` · ${movedCount} moved` : ""
-        } · ${alertCount} alert${alertCount === 1 ? "" : "s"} sent`
-      );
+        } · ${alertCount} alert${alertCount === 1 ? "" : "s"} sent`,
+        actionLabel: alertCount > 0 ? "View Alert Log →" : "View Clusters →",
+        onAction: () => {
+          setOpsTab(alertCount > 0 ? "alerts" : "clusters");
+          setView("ops");
+        },
+      });
     } catch (err) {
-      showToast(`Price run failed: ${parseErrorMessage(err)}`, true);
+      showToast({ msg: `Price run failed: ${parseErrorMessage(err)}`, isError: true });
     } finally {
       setRunningJob(false);
     }
   };
 
+  const isMetaMode = waConfig?.mode === "meta";
+  const waitingCount = queue.filter((q) => q.state === "ORDER_APPROVAL" || q.state === "HUMAN_HANDOVER").length;
+  const isLocked = view !== "ops";
+
   const navItems: Array<{ id: ViewMode; label: string; icon: typeof Columns2; badge?: number }> = [
-    { id: "split", label: "Live Demo", icon: Columns2 },
-    { id: "console", label: "Agent Desk", icon: Headphones, badge: waitingCount },
+    { id: "split", label: "Live Demo", icon: Columns2, badge: waitingCount },
     { id: "ops", label: "Clusters & Feed", icon: Layers },
   ];
 
-  const isLocked = view !== "ops";
-
   return (
-    <div className={`bg-[#F3F5F3] text-slate-900 flex flex-col ${isLocked ? "min-h-screen xl:h-screen xl:overflow-hidden" : "min-h-screen"}`}>
-      {/* Minimal Clean Header */}
+    <div
+      className={`bg-[#F3F5F3] text-slate-900 flex flex-col ${
+        isLocked ? "min-h-screen xl:h-screen xl:overflow-hidden" : "min-h-screen"
+      }`}
+    >
+      {/* Header */}
       <header className="sticky top-0 z-30 shrink-0 border-b border-slate-200 bg-white">
         <div className="mx-auto max-w-[1600px] px-4 h-14 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 shrink-0">
@@ -190,15 +545,33 @@ export default function App() {
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
+            <span
+              className={`hidden md:inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10.5px] font-semibold ${
+                wsStatus === "live"
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                  : "border-slate-200 bg-slate-50 text-slate-600"
+              }`}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  syncing
+                    ? "bg-amber-500 animate-ping"
+                    : wsStatus === "live"
+                    ? "bg-emerald-500"
+                    : "bg-slate-400"
+                }`}
+              />
+              {syncing ? "Syncing" : wsStatus === "live" ? "Live" : "Auto-sync"}
+            </span>
+
             {!isMetaMode && (
               <button
                 type="button"
                 disabled={runningJob}
                 onClick={() => void handleRunFeed("Barabanki", 5.5)}
-                title="Trigger a +5.5% DAP 50kg spike in Barabanki to demo cluster updates & alerts"
                 className="hidden sm:inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 transition disabled:opacity-50"
               >
-                <Zap className="h-3.5 w-3.5 text-amber-600" />
+                {runningJob ? <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-700" /> : <Zap className="h-3.5 w-3.5 text-amber-600" />}
                 <span>Simulate Spike</span>
               </button>
             )}
@@ -215,12 +588,12 @@ export default function App() {
         </div>
       </header>
 
-      {/* Toast */}
+      {/* Actionable Toast */}
       {toast && (
         <div className="fixed top-16 right-4 z-50 max-w-md">
           <div
             role="status"
-            className={`flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-xs font-medium shadow-lg ${
+            className={`flex items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs font-medium shadow-lg ${
               toast.isError ? "border-rose-200 bg-rose-50 text-rose-800" : "border-emerald-200 bg-white text-slate-900"
             }`}
           >
@@ -230,7 +603,19 @@ export default function App() {
               <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
             )}
             <span>{toast.msg}</span>
-            <button type="button" onClick={() => setToast(null)} className="ml-1 text-slate-400 hover:text-slate-600">
+            {toast.actionLabel && toast.onAction && (
+              <button
+                type="button"
+                onClick={() => {
+                  toast.onAction?.();
+                  setToast(null);
+                }}
+                className="shrink-0 font-bold text-[#166534] hover:underline whitespace-nowrap"
+              >
+                {toast.actionLabel}
+              </button>
+            )}
+            <button type="button" onClick={() => setToast(null)} className="ml-0.5 text-slate-400 hover:text-slate-600">
               <X className="h-3.5 w-3.5" />
             </button>
           </div>
@@ -250,8 +635,14 @@ export default function App() {
                 retailers={retailers}
                 selectedPhone={selectedPhone}
                 onSelectPhone={setSelectedPhone}
-                refreshSignal={refreshSignal}
-                onAfterMessage={bumpRefresh}
+                messages={messagesByPhone[selectedPhone] ?? []}
+                messagesLoading={messagesLoading}
+                messagesError={messagesError}
+                onRetryMessages={() => void loadMessagesForPhone(selectedPhone, true)}
+                onOptimisticSend={handleOptimisticSend}
+                onSendCommitted={handleSendCommitted}
+                onSendFailed={handleSendFailed}
+                alertedRetailerIds={alertedRetailerIds}
                 isMetaMode={isMetaMode}
               />
             </div>
@@ -261,37 +652,39 @@ export default function App() {
                 allQueue={queue}
                 loading={consoleLoading}
                 error={consoleError}
-                onRetry={() => {
-                  setConsoleLoading(true);
-                  setConsoleError(null);
-                  bumpRefresh();
-                }}
+                onRetry={() => void refreshDesk()}
+                selectedRetailerPhone={selectedPhone}
                 onSelectRetailerPhone={setSelectedPhone}
-                onDataMutated={bumpRefresh}
+                onOpenCluster={handleOpenCluster}
+                onOptimisticAgentReply={handleOptimisticAgentReply}
+                onAgentReplyCommitted={handleAgentReplyCommitted}
+                onAgentReplyFailed={handleAgentReplyFailed}
+                onOrderDecided={handleOrderDecided}
+                onResolved={handleResolved}
               />
             </div>
           </div>
         )}
 
-        {view === "console" && (
-          <div className="flex-1 h-[680px] xl:h-full min-h-0 overflow-hidden">
-            <AgentConsole
-              agents={agents}
-              allQueue={queue}
-              loading={consoleLoading}
-              error={consoleError}
-              onRetry={() => {
-                setConsoleLoading(true);
-                setConsoleError(null);
-                bumpRefresh();
-              }}
-              onSelectRetailerPhone={setSelectedPhone}
-              onDataMutated={bumpRefresh}
-            />
-          </div>
+        {view === "ops" && (
+          <ClustersOps
+            clusters={clusters}
+            changes={changes}
+            runs={runs}
+            alerts={alerts}
+            routes={routes}
+            loading={opsLoading}
+            error={opsError}
+            onRetry={() => void refreshOps()}
+            activeTab={opsTab}
+            onChangeTab={setOpsTab}
+            selectedClusterRequest={selectedClusterRequest}
+            onClearClusterRequest={() => setSelectedClusterRequest(null)}
+            onOpenRetailerChat={handleOpenRetailerChat}
+            onSimulateSpike={() => void handleRunFeed("Barabanki", 5.5)}
+            onDataMutated={() => void Promise.all([refreshOps(), refreshDesk()])}
+          />
         )}
-
-        {view === "ops" && <ClustersOps refreshSignal={refreshSignal} onDataMutated={bumpRefresh} />}
       </main>
     </div>
   );

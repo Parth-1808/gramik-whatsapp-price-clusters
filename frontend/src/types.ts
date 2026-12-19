@@ -39,6 +39,16 @@ export interface ClusterItem {
   updated_at: string;
 }
 
+export interface ClusterRetailerItem {
+  id: number;
+  phone: string;
+  shop_name: string;
+  owner_name: string;
+  district: string;
+  pin_code: string;
+  language: string;
+}
+
 export interface ClusterChangeItem {
   id: number;
   run_id: number;
@@ -60,6 +70,12 @@ export interface PriceRunItem {
   error_message?: string | null;
 }
 
+export interface PriceHistoryPoint {
+  run_id: number;
+  price: number;
+  recorded_at: string;
+}
+
 export interface AlertLogItem {
   id: number;
   run_id: number;
@@ -73,6 +89,23 @@ export interface AlertLogItem {
   delta_pct: number;
   message_id: number | null;
   sent_at: string;
+}
+
+export interface ProductPriceItem {
+  sku_id: number;
+  sku_code: string;
+  name: string;
+  category: string;
+  brand: string;
+  pack_size: number;
+  unit: string;
+  comparable_group: string;
+  stock_status: string;
+  location_id: number;
+  district: string;
+  dark_store_code: string;
+  price: number;
+  updated_at: string;
 }
 
 export interface RetailerItem {
@@ -99,6 +132,17 @@ export interface MessageItem {
   wa_message_id: string;
   metadata_json: Record<string, unknown>;
   timestamp: string;
+  pending?: boolean;
+}
+
+export interface SimulatorSendResponse {
+  status: string;
+  processed: number;
+  duplicates_skipped: number;
+  conversation_state: string | null;
+  retailer: RetailerItem | null;
+  inbound_message: MessageItem | null;
+  replies: MessageItem[];
 }
 
 export interface AgentItem {
@@ -142,7 +186,13 @@ export interface QueueItem {
     min_price: number;
     max_price: number;
     avg_price: number;
-    members: Array<{ sku_id: number; sku_name: string; district: string; price: number }>;
+    members: Array<{
+      sku_id: number;
+      location_id: number;
+      sku_name: string;
+      district: string;
+      price: number;
+    }>;
     trend_24h: QueueTrendPoint[];
   } | null;
   latest_order: {
@@ -151,6 +201,10 @@ export interface QueueItem {
     total: number;
     status: string;
     hub_name: string;
+    route_code: string | null;
+    stop_sequence: number | null;
+    eta_window: string | null;
+    items: Array<{ sku_name: string; qty: number; unit_price: number }>;
   } | null;
   messages: Array<{
     id: number;
@@ -158,7 +212,42 @@ export interface QueueItem {
     msg_type: string;
     body: string;
     timestamp: string;
+    pending?: boolean;
   }>;
+}
+
+export interface DeliveryStopItem {
+  id: number;
+  stop_sequence: number;
+  order_id: number;
+  order_number: string;
+  order_total: number;
+  order_status: string;
+  items_summary: string;
+  retailer_id: number;
+  shop_name: string;
+  phone: string;
+  pin_code: string;
+  distance_from_prev_km: number;
+  eta_window: string;
+  status: string;
+}
+
+export interface DeliveryRouteItem {
+  id: number;
+  route_code: string;
+  dark_store_name: string;
+  district: string;
+  dispatch_slot: string;
+  vehicle_type: string;
+  driver_name: string;
+  driver_phone: string;
+  total_bags: number;
+  total_weight_kg: number;
+  total_distance_km: number;
+  status: "planned" | "in_transit" | "completed";
+  created_at: string;
+  stops: DeliveryStopItem[];
 }
 
 export interface WhatsAppConfigStatus {
