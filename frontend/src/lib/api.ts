@@ -3,7 +3,6 @@ import type {
   AlertLogItem,
   ClusterChangeItem,
   ClusterItem,
-  DeliveryRouteItem,
   LocationItem,
   MessageItem,
   PriceRunItem,
@@ -40,6 +39,7 @@ export const api = {
     apiJson<{
       run_id: number;
       rows_changed: number;
+      duplicate_skipped: boolean;
       clustering?: { active_clusters: number; member_moved_count: number; created_count: number } | null;
       alerts?: { alerts_sent: number; clusters_triggered: number } | null;
     }>("/api/runs/trigger", {
@@ -47,10 +47,13 @@ export const api = {
       body: JSON.stringify(body ?? {}),
     }),
   uploadCsv: (csv_text: string, idempotency_key: string) =>
-    apiJson<{ run_id: number; rows_in: number; rows_changed: number }>("/api/runs/upload-csv", {
-      method: "POST",
-      body: JSON.stringify({ csv_text, idempotency_key }),
-    }),
+    apiJson<{ run_id: number; rows_in: number; rows_changed: number; duplicate_skipped: boolean }>(
+      "/api/runs/upload-csv",
+      {
+        method: "POST",
+        body: JSON.stringify({ csv_text, idempotency_key }),
+      }
+    ),
   getRetailers: (search = "", limit = 100) => {
     const q = new URLSearchParams({ limit: String(limit) });
     if (search.trim()) q.set("search", search.trim());
@@ -58,14 +61,7 @@ export const api = {
   },
   getRetailerMessages: (retailerId: number) =>
     apiJson<MessageItem[]>(`/api/retailers/${retailerId}/messages`),
-  sendSimulatorWhatsApp: (payload: {
-    phone: string;
-    body: string;
-    msg_type?: string;
-    profile_name?: string;
-    audio_transcript_hint?: string;
-    audio_base64?: string;
-  }) =>
+  sendSimulatorWhatsApp: (payload: { phone: string; body: string; profile_name?: string }) =>
     apiJson<{
       processed: number;
       replies: Array<{ retailer_id: number; state: string; body: string; msg_type: string }>;
@@ -88,20 +84,6 @@ export const api = {
     apiJson<{ status: string }>(`/api/console/chats/${conversationId}/resolve`, {
       method: "POST",
     }),
-  verifyPayment: (paymentId: number, agentId: number, approved: boolean, notes = "") =>
-    apiJson<{ payment_id: number; status: string; route_code: string | null }>(
-      `/api/console/payments/${paymentId}/verify`,
-      {
-        method: "POST",
-        body: JSON.stringify({ agent_id: agentId, approved, notes }),
-      }
-    ),
-  getRoutes: () => apiJson<DeliveryRouteItem[]>("/api/routes"),
-  updateRouteStatus: (routeId: number, status: "planned" | "in_transit" | "completed") =>
-    apiJson<{ id: number; status: string }>(`/api/routes/${routeId}/status`, {
-      method: "POST",
-      body: JSON.stringify({ status }),
-    }),
 };
 
 export function formatInr(amount: number): string {
@@ -110,7 +92,9 @@ export function formatInr(amount: number): string {
 
 export function formatTimeIst(iso: string): string {
   try {
-    return new Date(iso).toLocaleTimeString("en-IN", {
+    const normalized = /(?:Z|[+-]\d{2}:\d{2})$/.test(iso) ? iso : `${iso}Z`;
+    return new Date(normalized).toLocaleTimeString("en-IN", {
+      timeZone: "Asia/Kolkata",
       hour: "2-digit",
       minute: "2-digit",
       hour12: true,
