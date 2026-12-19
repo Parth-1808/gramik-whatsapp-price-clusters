@@ -20,13 +20,6 @@ class MetaInteractiveContent(BaseModel):
     list_reply: MetaInteractiveReply | None = None
 
 
-class MetaAudioContent(BaseModel):
-    id: str | None = None
-    mime_type: str | None = None
-    transcript_hint: str | None = None
-    audio_base64: str | None = None
-
-
 class MetaButtonContent(BaseModel):
     payload: str
     text: str
@@ -40,7 +33,6 @@ class MetaInboundMessage(BaseModel):
     text: MetaTextContent | None = None
     interactive: MetaInteractiveContent | None = None
     button: MetaButtonContent | None = None
-    audio: MetaAudioContent | None = None
 
     model_config = {"populate_by_name": True}
 
@@ -57,15 +49,6 @@ class MetaInboundMessage(BaseModel):
         if self.type == "button" and self.button:
             meta["button_payload"] = self.button.payload
             return (self.button.text or self.button.payload).strip(), "interactive", meta
-        if self.type == "audio" and self.audio:
-            meta["audio_id"] = self.audio.id
-            meta["mime_type"] = self.audio.mime_type
-            if self.audio.audio_base64:
-                meta["audio_base64"] = self.audio.audio_base64
-            hint = (self.audio.transcript_hint or "").strip()
-            if hint:
-                meta["transcript_hint"] = hint
-            return hint, "audio", meta
         return "", self.type, meta
 
 
@@ -107,8 +90,5 @@ class SimulatorInboundRequest(BaseModel):
 
     phone: str
     body: str = ""
-    msg_type: str = "text"
     profile_name: str = ""
-    audio_transcript_hint: str | None = None
-    audio_base64: str | None = None
     wa_message_id: str | None = None

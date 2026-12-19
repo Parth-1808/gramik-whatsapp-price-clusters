@@ -1,14 +1,13 @@
-# Supabase Backend Configuration
+# Supabase PostgreSQL Setup
 
-This folder contains PostgreSQL migrations designed for **Supabase** (Postgres 15+).
+This folder holds the clean PostgreSQL migration (`migrations/001_initial_schema.sql`) matching `backend/app/db/models.py` (17 tables with Row Level Security enabled).
 
-## Setup Options
+## Options
 
-1. **Hosted Supabase Project (Recommended for Production / Demo)**:
-   - Create a project on Supabase.
-   - Copy your Postgres connection string (Transaction Pooler port `6543` or Direct port `5432`) into `.env` as `DATABASE_URL`.
-   - Optionally copy `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `SUPABASE_SERVICE_ROLE_KEY` into `.env`.
-   - Apply the schema migration in `supabase/migrations/` via the Supabase SQL Editor or `supabase db push` (or run `alembic upgrade head` from `backend/`).
+1. **Hosted Supabase (for Vercel deployment)**:
+   - Run `supabase/migrations/001_initial_schema.sql` in the Supabase SQL Editor.
+   - Set `DATABASE_URL` in `.env` (or Vercel env vars) to your Supabase connection string (Supavisor pooler port `6543` or direct port `5432`).
+   - Run `python scripts/seed_data.py` inside `backend/`.
 
-2. **Zero-Config Local Evaluation**:
-   - Leaving `DATABASE_URL=sqlite:///./gramik.db` in `.env` uses local SQLite with identical SQLAlchemy models so tests and demos work offline out-of-the-box.
+2. **Local SQLite fallback (zero config)**:
+   - Leave `DATABASE_URL=sqlite:///./gramik.db` in `.env` — the backend creates tables and seeds automatically on startup.

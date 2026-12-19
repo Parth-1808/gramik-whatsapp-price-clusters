@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
@@ -12,20 +12,17 @@ from app.services.transport import WhatsAppTransport, realtime_hub
 
 @dataclass(frozen=True)
 class HandoverResult:
-    """Result of routing a retailer chat to a human sales agent."""
+    """Result of routing a retailer chat to its cluster's assigned human agent."""
 
     conversation_id: int
     assigned_agent_id: int
     assigned_agent_name: str
-    primary_agent_id: int
-    primary_agent_name: str
     cluster_id: int | None
-    is_load_balanced: bool
     bot_notice: str
 
 
 class HandoverService:
-    """M6: Route retailer chats to cluster-owning agents with load-balanced overflow."""
+    """M6: Route retailer chats directly to the human sales agent owning the active cluster."""
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
@@ -39,7 +36,7 @@ class HandoverService:
         transport: WhatsAppTransport | None = None,
         send_notice: bool = True,
     ) -> HandoverResult:
-        """Assign chat to the cluster's agent (or least-loaded active backup if overloaded)."""
+        """Assign the chat to the cluster's owner agent and notify the web console."""
         cluster = self._resolve_target_cluster(db, retailer, conversation)
         active_agents = db.scalars(select(Agent).where(Agent.active.is_(True)).order_by(Agent.id)).all()
         if not active_agents:
@@ -47,46 +44,18 @@ class HandoverService:
         if not active_agents:
             raise ValueError("No agents available for handover.")
 
-        primary_agent = (
+        assigned_agent = (
             db.get(Agent, cluster.agent_id)
             if cluster is not None and cluster.agent_id is not None
             else active_agents[0]
         )
-        if primary_agent is None or not primary_agent.active:
-            primary_agent = active_agents[0]
-
-        # Count currently open HUMAN_HANDOVER chats per active agent (Bonus #3 load balancing).
-        queue_counts: dict[int, int] = {a.id: 0 for a in active_agents}
-        rows = db.execute(
-            select(Conversation.agent_id, func.count(Conversation.id))
-            .where(
-                Conversation.state == "HUMAN_HANDOVER",
-                Conversation.agent_id.is_not(None),
-                Conversation.id != conversation.id,
-            )
-            .group_by(Conversation.agent_id)
-        ).all()
-        for ag_id, cnt in rows:
-            if ag_id in queue_counts:
-                queue_counts[ag_id] = int(cnt)
-
-        cap = min(primary_agent.max_concurrent_chats, self.settings.max_active_chats_per_agent)
-        primary_load = queue_counts.get(primary_agent.id, 0)
-        assigned_agent = primary_agent
-        is_load_balanced = False
-
-        if primary_load >= cap and len(active_agents) > 1:
-            candidate = min(active_agents, key=lambda a: (queue_counts.get(a.id, 0), a.id))
-            if candidate.id != primary_agent.id and queue_counts.get(candidate.id, 0) < primary_load:
-                assigned_agent = candidate
-                is_load_balanced = True
+        if assigned_agent is None or not assigned_agent.active:
+            assigned_agent = active_agents[0]
 
         conversation.state = "HUMAN_HANDOVER"
         conversation.agent_id = assigned_agent.id
-        conversation.primary_agent_id = primary_agent.id
         conversation.cluster_id = cluster.id if cluster else conversation.cluster_id
         conversation.handover_reason = reason
-        conversation.is_load_balanced = is_load_balanced
         conversation.updated_at = utcnow()
         db.flush()
 
@@ -104,12 +73,7 @@ class HandoverService:
                 body=notice,
                 direction="outbound_bot",
                 agent_id=assigned_agent.id,
-                metadata={
-                    "handover": True,
-                    "reason": reason,
-                    "is_load_balanced": is_load_balanced,
-                    "primary_agent_name": primary_agent.name,
-                },
+                metadata={"handover": True, "reason": reason},
             )
 
         realtime_hub.broadcast_sync(
@@ -118,8 +82,6 @@ class HandoverService:
                 "conversation_id": conversation.id,
                 "retailer_id": retailer.id,
                 "assigned_agent_id": assigned_agent.id,
-                "primary_agent_id": primary_agent.id,
-                "is_load_balanced": is_load_balanced,
                 "reason": reason,
             },
         )
@@ -127,10 +89,7 @@ class HandoverService:
             conversation_id=conversation.id,
             assigned_agent_id=assigned_agent.id,
             assigned_agent_name=assigned_agent.name,
-            primary_agent_id=primary_agent.id,
-            primary_agent_name=primary_agent.name,
             cluster_id=cluster.id if cluster else None,
-            is_load_balanced=is_load_balanced,
             bot_notice=notice,
         )
 

@@ -13,8 +13,6 @@ class LocationOut(BaseModel):
     state: str
     dark_store_code: str
     pin_codes: list[str]
-    lat: float
-    lng: float
 
 
 class ProductPriceOut(BaseModel):

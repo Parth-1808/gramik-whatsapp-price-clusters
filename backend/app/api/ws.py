@@ -9,11 +9,10 @@ router = APIRouter(tags=["realtime"])
 
 @router.websocket("/ws/live")
 async def websocket_live_stream(websocket: WebSocket) -> None:
-    """Stream live WhatsApp messages, price runs, clusters, and route events to UI clients."""
+    """Stream live WhatsApp messages, price runs, and cluster update events."""
     await realtime_hub.connect(websocket)
     try:
         while True:
-            # Keep connection alive; ignore client ping payloads safely.
             await websocket.receive_text()
     except WebSocketDisconnect:
         realtime_hub.disconnect(websocket)

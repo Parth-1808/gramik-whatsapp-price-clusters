@@ -13,16 +13,15 @@ if str(BACKEND_ROOT) not in sys.path:
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import func, select
 
 if TYPE_CHECKING:
     from apscheduler.schedulers.background import BackgroundScheduler
 
-from app.api import catalog, clusters, console, retailers, routes, runs, webhook, ws
+from app.api import catalog, clusters, console, retailers, runs, webhook, ws
 from app.config import Settings, get_settings
 from app.db.base import SessionLocal, check_db_health, init_db
 from app.db.models import Product
-from app.db.supabase_client import get_supabase_client
-from sqlalchemy import func, select
 from app.services.alerts import AlertService
 from app.services.clustering import ClusteringService
 from app.services.locks import pipeline_lock
@@ -34,7 +33,7 @@ settings = get_settings()
 
 
 def _scheduled_price_feed_job() -> None:
-    """Periodic M1 price feed reconciliation + full M2/M3 clustering."""
+    """Periodic M1 price feed job -> M2/M3 clustering -> M5 price alerts."""
     try:
         with pipeline_lock, SessionLocal() as db:
             service = PriceFeedService()
@@ -76,39 +75,6 @@ def _scheduled_price_feed_job() -> None:
         logger.exception("Scheduled M1 price feed run failed")
 
 
-def _live_market_tick_job() -> None:
-    """Continuous real-time market price tick + scoped sub-second re-clustering."""
-    try:
-        with pipeline_lock, SessionLocal() as db:
-            service = PriceFeedService()
-            ticks = service.generate_live_micro_ticks(db, count=2)
-            if not ticks:
-                return
-            tick_result = service.ingest_live_ticks(db, ticks=ticks, source="live_stream")
-            if tick_result.run_id is not None and tick_result.affected_groups:
-                summary = ClusteringService().recompute(
-                    db,
-                    run_id=tick_result.run_id,
-                    comparable_groups=tick_result.affected_groups,
-                )
-                AlertService().dispatch_for_run(
-                    db,
-                    run_id=tick_result.run_id,
-                    candidate_cluster_ids=summary.changed_cluster_ids or None,
-                )
-                realtime_hub.broadcast_sync(
-                    "live_tick_applied",
-                    {
-                        "run_id": tick_result.run_id,
-                        "ticks_applied": tick_result.ticks_applied,
-                        "affected_groups": tick_result.affected_groups,
-                        "active_clusters": summary.active_clusters,
-                    },
-                )
-    except Exception:
-        logger.exception("Continuous live market tick failed")
-
-
 def create_app(custom_settings: Settings | None = None) -> FastAPI:
     """Build and configure the FastAPI application."""
     cfg = custom_settings or settings
@@ -138,20 +104,8 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
                 max_instances=1,
                 coalesce=True,
             )
-            scheduler.add_job(
-                _live_market_tick_job,
-                "interval",
-                seconds=cfg.live_tick_interval_seconds,
-                id="gramik_live_tick_stream",
-                max_instances=1,
-                coalesce=True,
-            )
             scheduler.start()
-            logger.info(
-                "Started M1 price feed (%ss) and live tick stream (%ss)",
-                cfg.feed_interval_seconds,
-                cfg.live_tick_interval_seconds,
-            )
+            logger.info("Started M1 price feed scheduler (%ss interval)", cfg.feed_interval_seconds)
 
         try:
             yield
@@ -161,7 +115,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title=cfg.app_name,
-        version="0.1.0",
+        version="1.0.0",
         description="WhatsApp Price Clusters for B2B Agri-Input Trading",
         lifespan=app_lifespan,
     )
@@ -177,22 +131,18 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     @app.get("/api/health", tags=["system"])
     def health_check() -> dict:
         """Health endpoint verifying database connectivity and runtime modes."""
-        db_status = check_db_health()
-        supabase_sdk_configured = get_supabase_client() is not None
         return {
             "status": "ok",
             "app": cfg.app_name,
             "environment": cfg.app_env,
             "whatsapp_mode": cfg.whatsapp_mode,
             "feed_interval_seconds": cfg.feed_interval_seconds,
-            "database": db_status,
-            "supabase_sdk_configured": supabase_sdk_configured,
+            "database": check_db_health(),
         }
 
     app.include_router(catalog.router)
     app.include_router(clusters.router)
     app.include_router(console.router)
-    app.include_router(routes.router)
     app.include_router(runs.router)
     app.include_router(retailers.router)
     app.include_router(webhook.router)

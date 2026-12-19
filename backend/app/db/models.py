@@ -39,7 +39,6 @@ class Product(Base):
     brand: Mapped[str] = mapped_column(String(80), nullable=False)
     pack_size: Mapped[float] = mapped_column(Float, nullable=False)
     unit: Mapped[str] = mapped_column(String(20), nullable=False)
-    pack_weight_kg: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
     comparable_group: Mapped[str] = mapped_column(String(80), nullable=False, index=True)
     base_price: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
     stock_status: Mapped[str] = mapped_column(String(30), nullable=False, default="Available")
@@ -56,8 +55,6 @@ class Location(Base):
     state: Mapped[str] = mapped_column(String(80), nullable=False, default="Uttar Pradesh")
     dark_store_code: Mapped[str] = mapped_column(String(30), unique=True, nullable=False)
     pin_codes: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
-    lat: Mapped[float] = mapped_column(Float, nullable=False)
-    lng: Mapped[float] = mapped_column(Float, nullable=False)
 
 
 class PriceRun(Base):
@@ -121,7 +118,6 @@ class Agent(Base):
     phone: Mapped[str] = mapped_column(String(30), unique=True, nullable=False)
     email: Mapped[str] = mapped_column(String(120), nullable=False)
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
-    max_concurrent_chats: Mapped[int] = mapped_column(Integer, nullable=False, default=4)
     primary_districts: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
 
 
@@ -209,8 +205,6 @@ class Retailer(Base):
     language: Mapped[str] = mapped_column(String(10), nullable=False, default="hi")
     preferred_skus: Mapped[list[int]] = mapped_column(MutableList.as_mutable(JSON), nullable=False, default=list)
     onboarded: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    lat: Mapped[float | None] = mapped_column(Float, nullable=True)
-    lng: Mapped[float | None] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
@@ -232,11 +226,9 @@ class Conversation(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     retailer_id: Mapped[int] = mapped_column(ForeignKey("retailer.id", ondelete="CASCADE"), unique=True, nullable=False)
     agent_id: Mapped[int | None] = mapped_column(ForeignKey("agent.id", ondelete="SET NULL"), nullable=True, index=True)
-    primary_agent_id: Mapped[int | None] = mapped_column(ForeignKey("agent.id", ondelete="SET NULL"), nullable=True)
     cluster_id: Mapped[int | None] = mapped_column(ForeignKey("cluster.id", ondelete="SET NULL"), nullable=True)
     state: Mapped[str] = mapped_column(String(40), nullable=False, default="NEW", index=True)
     handover_reason: Mapped[str | None] = mapped_column(String(160), nullable=True)
-    is_load_balanced: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     context_json: Mapped[dict[str, Any]] = mapped_column(MutableDict.as_mutable(JSON), nullable=False, default=dict)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
@@ -280,21 +272,6 @@ class PriceAlertLog(Base):
     sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
-class PriceLock(Base):
-    """Rate lock holding a quoted price for a configurable window (Bonus #5)."""
-
-    __tablename__ = "price_lock"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    retailer_id: Mapped[int] = mapped_column(ForeignKey("retailer.id", ondelete="CASCADE"), nullable=False, index=True)
-    sku_id: Mapped[int] = mapped_column(ForeignKey("product.id", ondelete="CASCADE"), nullable=False)
-    location_id: Mapped[int] = mapped_column(ForeignKey("location.id", ondelete="CASCADE"), nullable=False)
-    locked_price: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
-    status: Mapped[str] = mapped_column(String(20), nullable=False, default="active")
-    locked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-
-
 class Order(Base):
     """Retailer order header (Annexure B: order)."""
 
@@ -304,9 +281,7 @@ class Order(Base):
     order_number: Mapped[str] = mapped_column(String(30), unique=True, nullable=False, index=True)
     retailer_id: Mapped[int] = mapped_column(ForeignKey("retailer.id", ondelete="CASCADE"), nullable=False, index=True)
     location_id: Mapped[int] = mapped_column(ForeignKey("location.id"), nullable=False)
-    price_lock_id: Mapped[int | None] = mapped_column(ForeignKey("price_lock.id", ondelete="SET NULL"), nullable=True)
     status: Mapped[str] = mapped_column(String(30), nullable=False, default="confirmed")
-    payment_status: Mapped[str] = mapped_column(String(30), nullable=False, default="awaiting_payment")
     total: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
@@ -328,67 +303,3 @@ class OrderItem(Base):
 
     order: Mapped["Order"] = relationship(back_populates="items")
     product: Mapped["Product"] = relationship()
-
-
-class PaymentTransaction(Base):
-    """Sandbox UPI QR + UTR payment verification ledger (Extension)."""
-
-    __tablename__ = "payment_transaction"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    order_id: Mapped[int] = mapped_column(ForeignKey("order.id", ondelete="CASCADE"), nullable=False, index=True)
-    retailer_id: Mapped[int] = mapped_column(ForeignKey("retailer.id", ondelete="CASCADE"), nullable=False, index=True)
-    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
-    upi_vpa: Mapped[str] = mapped_column(String(80), nullable=False)
-    upi_uri: Mapped[str] = mapped_column(Text, nullable=False)
-    qr_svg: Mapped[str] = mapped_column(Text, nullable=False)
-    utr_number: Mapped[str | None] = mapped_column(String(32), unique=True, nullable=True, index=True)
-    status: Mapped[str] = mapped_column(String(30), nullable=False, default="awaiting_payment", index=True)
-    verified_by_agent_id: Mapped[int | None] = mapped_column(ForeignKey("agent.id", ondelete="SET NULL"), nullable=True)
-    notes: Mapped[str | None] = mapped_column(String(240), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
-
-
-class DeliveryRoute(Base):
-    """Dark-store batched dispatch route across UP pin zones (Extension)."""
-
-    __tablename__ = "delivery_route"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    route_code: Mapped[str] = mapped_column(String(40), unique=True, nullable=False, index=True)
-    dark_store_id: Mapped[int] = mapped_column(ForeignKey("location.id"), nullable=False, index=True)
-    dispatch_slot: Mapped[str] = mapped_column(String(60), nullable=False)
-    vehicle_type: Mapped[str] = mapped_column(String(40), nullable=False)
-    driver_name: Mapped[str] = mapped_column(String(80), nullable=False)
-    driver_phone: Mapped[str] = mapped_column(String(30), nullable=False)
-    total_weight_kg: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
-    total_distance_km: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
-    status: Mapped[str] = mapped_column(String(30), nullable=False, default="planned")
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
-
-    dark_store: Mapped["Location"] = relationship()
-    stops: Mapped[list["DeliveryStop"]] = relationship(
-        back_populates="route", cascade="all, delete-orphan", order_by="DeliveryStop.stop_sequence"
-    )
-
-
-class DeliveryStop(Base):
-    """Ordered retailer stop along a Dark Store delivery route (Extension)."""
-
-    __tablename__ = "delivery_stop"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    route_id: Mapped[int] = mapped_column(ForeignKey("delivery_route.id", ondelete="CASCADE"), nullable=False, index=True)
-    order_id: Mapped[int] = mapped_column(ForeignKey("order.id", ondelete="CASCADE"), unique=True, nullable=False)
-    retailer_id: Mapped[int] = mapped_column(ForeignKey("retailer.id", ondelete="CASCADE"), nullable=False)
-    stop_sequence: Mapped[int] = mapped_column(Integer, nullable=False)
-    distance_from_prev_km: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
-    eta_window: Mapped[str] = mapped_column(String(60), nullable=False)
-    lat: Mapped[float] = mapped_column(Float, nullable=False)
-    lng: Mapped[float] = mapped_column(Float, nullable=False)
-    status: Mapped[str] = mapped_column(String(30), nullable=False, default="pending")
-
-    route: Mapped["DeliveryRoute"] = relationship(back_populates="stops")
-    order: Mapped["Order"] = relationship()
-    retailer: Mapped["Retailer"] = relationship()

@@ -23,8 +23,6 @@ def list_locations(db: Session = Depends(get_db)) -> list[LocationOut]:
             state=loc.state,
             dark_store_code=loc.dark_store_code,
             pin_codes=list(loc.pin_codes or []),
-            lat=loc.lat,
-            lng=loc.lng,
         )
         for loc in locations
     ]
@@ -50,7 +48,6 @@ def list_products(
             "brand": p.brand,
             "pack_size": p.pack_size,
             "unit": p.unit,
-            "pack_weight_kg": p.pack_weight_kg,
             "comparable_group": p.comparable_group,
             "base_price": float(p.base_price),
             "stock_status": p.stock_status,

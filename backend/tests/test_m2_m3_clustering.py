@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from datetime import timedelta
 from decimal import Decimal
 
 from fastapi.testclient import TestClient
@@ -9,17 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.db.base import get_db
-from app.db.models import (
-    Cluster,
-    ClusterChangeLog,
-    ClusterHistory,
-    ClusterMember,
-    Location,
-    PriceCurrent,
-    Product,
-    RetailerCluster,
-    utcnow,
-)
+from app.db.models import Cluster, ClusterChangeLog, ClusterMember, PriceCurrent, RetailerCluster
 from app.main import create_app
 from app.services.clustering import ClusteringService
 from app.services.price_feed import PriceFeedService
@@ -43,7 +32,6 @@ def test_every_sku_location_assigned_to_one_valid_cluster(db_session: Session) -
         assert "Rs." in cluster.label
         assert cluster.agent_id is not None
 
-    # Every seeded retailer is subscribed to relevant clusters.
     retailer_links = db_session.scalar(select(func.count(RetailerCluster.retailer_id))) or 0
     assert retailer_links >= 100
 
@@ -54,7 +42,6 @@ def test_hungarian_id_stability_and_spike_change_log(db_session: Session) -> Non
     cluster_service = ClusteringService()
     feed_service = PriceFeedService()
 
-    # Record current cluster IDs for DAP_50KG.
     dap_before = {
         c.id: c.label
         for c in db_session.scalars(
@@ -63,7 +50,6 @@ def test_hungarian_id_stability_and_spike_change_log(db_session: Session) -> Non
     }
     assert len(dap_before) >= 1
 
-    # Recompute without any price changes -> zero created/removed/moved noise.
     no_change = cluster_service.recompute(db_session)
     assert no_change.created_count == 0
     assert no_change.removed_count == 0
@@ -77,7 +63,6 @@ def test_hungarian_id_stability_and_spike_change_log(db_session: Session) -> Non
     }
     assert set(dap_after_noop.keys()) == set(dap_before.keys())
 
-    # Inject a sharp +9% supply spike in Hardoi for DAP_50KG to force a cluster split/move.
     quotes = feed_service.generate_simulated_quotes(
         db_session,
         shock_district="Hardoi",
@@ -96,8 +81,8 @@ def test_hungarian_id_stability_and_spike_change_log(db_session: Session) -> Non
     assert change_types & {"member_moved", "created", "range_changed"}
 
 
-def test_live_tick_out_of_order_guard_and_cluster_endpoints(db_session: Session) -> None:
-    """Verify real-time live ticks ignore stale timestamps and expose 24h cluster trend API."""
+def test_cluster_endpoints_and_24h_trend(db_session: Session) -> None:
+    """Verify cluster list, change log, 24h trend series, and duplicate-skip trigger safety."""
     seed_all(db_session)
     test_settings = Settings(app_env="test", auto_start_scheduler=False)
     app = create_app(custom_settings=test_settings)
@@ -110,51 +95,17 @@ def test_live_tick_out_of_order_guard_and_cluster_endpoints(db_session: Session)
 
         trend = client.get(f"/api/clusters/{first_cluster_id}/trend").json()
         assert len(trend) >= 1
+        assert Decimal(str(trend[-1]["avg_price"])) >= 0
 
         changes = client.get("/api/clusters/changes").json()
         assert len(changes) >= 1
 
-        # Send live real-time tick for IFFCO DAP 50kg in Barabanki.
-        now = utcnow()
-        tick_resp = client.post(
-            "/api/runs/live-tick",
-            json={
-                "ticks": [
-                    {
-                        "sku_code": "FERT-DAP-IFFCO-50",
-                        "district": "Barabanki",
-                        "price": 1410.0,
-                        "event_ts": now.isoformat(),
-                    }
-                ],
-                "source": "live_webhook",
-            },
-        )
-        assert tick_resp.status_code == 200
-        assert tick_resp.json()["ticks_applied"] == 1
-        assert tick_resp.json()["affected_groups"] == ["DAP_50KG"]
+        # Triggering the exact same idempotency_key twice must return 200 without crashing.
+        r1 = client.post("/api/runs/trigger", json={"idempotency_key": "idem:trigger:test1"})
+        assert r1.status_code == 200
+        assert r1.json()["duplicate_skipped"] is False
 
-        # Send stale tick dated 1 hour earlier -> must be ignored!
-        stale_resp = client.post(
-            "/api/runs/live-tick",
-            json={
-                "ticks": [
-                    {
-                        "sku_code": "FERT-DAP-IFFCO-50",
-                        "district": "Barabanki",
-                        "price": 1200.0,
-                        "event_ts": (now - timedelta(hours=1)).isoformat(),
-                    }
-                ]
-            },
-        )
-        assert stale_resp.status_code == 200
-        assert stale_resp.json()["stale_ignored"] == 1
-        assert stale_resp.json()["ticks_applied"] == 0
-
-        prod = db_session.scalar(select(Product).where(Product.sku_code == "FERT-DAP-IFFCO-50"))
-        loc = db_session.scalar(select(Location).where(Location.district == "Barabanki"))
-        pc = db_session.scalar(
-            select(PriceCurrent).where(PriceCurrent.sku_id == prod.id, PriceCurrent.location_id == loc.id)
-        )
-        assert Decimal(str(pc.price)) == Decimal("1410.00")
+        r2 = client.post("/api/runs/trigger", json={"idempotency_key": "idem:trigger:test1"})
+        assert r2.status_code == 200
+        assert r2.json()["duplicate_skipped"] is True
+        assert r2.json()["clustering"] is None

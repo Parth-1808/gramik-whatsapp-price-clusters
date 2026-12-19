@@ -12,7 +12,6 @@ from app.config import Settings, get_settings
 from app.db.base import get_db
 from app.db.models import Message, utcnow
 from app.schemas.whatsapp import (
-    MetaAudioContent,
     MetaChange,
     MetaContact,
     MetaContactProfile,
@@ -23,7 +22,6 @@ from app.schemas.whatsapp import (
     MetaWebhookPayload,
     SimulatorInboundRequest,
 )
-from app.services.stt import VoiceNoteTranscriber
 from app.services.transport import (
     WhatsAppTransport,
     get_or_create_retailer_conversation,
@@ -50,46 +48,20 @@ def process_whatsapp_payload(
 
     for entry in payload.entry:
         for change in entry.changes:
-            contacts_map = {
-                normalize_phone(c.wa_id): c.profile.name
-                for c in change.value.contacts
-            }
+            contacts_map = {normalize_phone(c.wa_id): c.profile.name for c in change.value.contacts}
             for inbound in change.value.messages:
-                existing = db.scalar(select(Message).where(Message.wa_message_id == inbound.id))
-                if existing is not None:
+                if db.scalar(select(Message).where(Message.wa_message_id == inbound.id)) is not None:
                     duplicates_skipped += 1
                     continue
 
                 norm_phone = normalize_phone(inbound.from_phone)
-                profile_name = contacts_map.get(norm_phone, "")
                 retailer, conversation = get_or_create_retailer_conversation(
                     db=db,
                     phone=norm_phone,
-                    profile_name=profile_name,
+                    profile_name=contacts_map.get(norm_phone, ""),
                 )
 
                 body_text, msg_type, msg_meta = inbound.extract_body_and_type()
-
-                # In live Meta Cloud API mode, download inbound audio bytes and transcribe immediately.
-                if (
-                    msg_type == "audio"
-                    and not body_text
-                    and not msg_meta.get("audio_base64")
-                    and msg_meta.get("audio_id")
-                    and settings.whatsapp_mode == "meta"
-                ):
-                    downloaded = transport.download_meta_media(str(msg_meta["audio_id"]))
-                    if downloaded is not None:
-                        audio_bytes, dl_mime = downloaded
-                        stt_res = VoiceNoteTranscriber(settings=settings).transcribe(
-                            audio_bytes=audio_bytes,
-                            mime_type=dl_mime,
-                        )
-                        if stt_res.success and stt_res.text:
-                            body_text = stt_res.text
-                            msg_meta["transcript_hint"] = stt_res.text
-                            msg_meta["stt_provider"] = stt_res.provider
-
                 inbound_msg = Message(
                     conversation_id=conversation.id,
                     retailer_id=retailer.id,
@@ -121,16 +93,15 @@ def process_whatsapp_payload(
                     },
                 )
 
-                replies = bot_engine.handle_inbound(
-                    db=db,
-                    retailer=retailer,
-                    conversation=conversation,
-                    raw_body=body_text,
-                    msg_type=msg_type,
-                    msg_meta=msg_meta,
-                    transport=transport,
+                outbound_replies.extend(
+                    bot_engine.handle_inbound(
+                        db=db,
+                        retailer=retailer,
+                        conversation=conversation,
+                        raw_body=body_text,
+                        transport=transport,
+                    )
                 )
-                outbound_replies.extend(replies)
                 processed += 1
 
     db.commit()
@@ -177,7 +148,7 @@ def send_from_whatsapp_simulator(
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
-    """Convert simulator input into an official Meta Cloud API webhook payload and process it."""
+    """Wrap simulator input into an official Meta Cloud API payload and run the same webhook handler."""
     if settings.whatsapp_mode != "simulator":
         raise HTTPException(
             status_code=403,
@@ -185,32 +156,6 @@ def send_from_whatsapp_simulator(
         )
     norm_phone = normalize_phone(req.phone)
     wamid = req.wa_message_id or f"wamid.in.{uuid.uuid4().hex[:20]}"
-
-    if req.msg_type == "audio":
-        inbound_msg = MetaInboundMessage(
-            **{
-                "from": norm_phone.lstrip("+"),
-                "id": wamid,
-                "timestamp": str(int(utcnow().timestamp())),
-                "type": "audio",
-                "audio": MetaAudioContent(
-                    id=f"audio.{uuid.uuid4().hex[:12]}",
-                    mime_type="audio/ogg",
-                    transcript_hint=req.audio_transcript_hint or req.body,
-                    audio_base64=req.audio_base64,
-                ),
-            }
-        )
-    else:
-        inbound_msg = MetaInboundMessage(
-            **{
-                "from": norm_phone.lstrip("+"),
-                "id": wamid,
-                "timestamp": str(int(utcnow().timestamp())),
-                "type": "text",
-                "text": MetaTextContent(body=req.body),
-            }
-        )
 
     meta_payload = MetaWebhookPayload(
         object="whatsapp_business_account",
@@ -227,7 +172,17 @@ def send_from_whatsapp_simulator(
                                     wa_id=norm_phone.lstrip("+"),
                                 )
                             ],
-                            messages=[inbound_msg],
+                            messages=[
+                                MetaInboundMessage(
+                                    **{
+                                        "from": norm_phone.lstrip("+"),
+                                        "id": wamid,
+                                        "timestamp": str(int(utcnow().timestamp())),
+                                        "type": "text",
+                                        "text": MetaTextContent(body=req.body),
+                                    }
+                                )
+                            ],
                         ),
                     )
                 ],
@@ -253,12 +208,7 @@ def get_whatsapp_config_status(settings: Settings = Depends(get_settings)) -> di
         "simulator_enabled": settings.whatsapp_mode == "simulator",
         "live_ready": settings.whatsapp_mode == "meta" and len(missing) == 0,
         "missing_env_vars": missing,
-        "webhook_verify_path": "/webhook/whatsapp",
-        "webhook_receive_path": "/webhook/whatsapp",
-        "simulator_send_path": "/api/simulator/whatsapp",
+        "webhook_path": "/webhook/whatsapp",
         "api_version": settings.whatsapp_api_version,
         "hmac_signature_enforced": bool(settings.whatsapp_app_secret),
-        "meta_phone_number_configured": bool(settings.whatsapp_phone_number_id),
-        "meta_access_token_configured": bool(settings.whatsapp_access_token),
-        "stt_configured": bool(settings.openai_api_key or settings.gemini_api_key),
     }

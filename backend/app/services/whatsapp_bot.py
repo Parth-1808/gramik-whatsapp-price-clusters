@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from datetime import timedelta, timezone
 from decimal import Decimal
@@ -14,24 +13,17 @@ from app.db.models import (
     Agent,
     ClusterMember,
     Conversation,
-    DeliveryRoute,
-    DeliveryStop,
     Location,
     Order,
     OrderItem,
-    PaymentTransaction,
     PriceCurrent,
-    PriceLock,
     Product,
     Retailer,
     utcnow,
 )
 from app.services.clustering import ClusteringService
 from app.services.handover import HandoverService
-from app.services.nlu import HinglishNLU, extract_pin_code, extract_utr_number
-from app.services.payment import PaymentService
-from app.services.routing import DeliveryRoutingService
-from app.services.stt import VoiceNoteTranscriber
+from app.services.nlu import HinglishNLU, extract_pin_code
 from app.services.transport import WhatsAppTransport, realtime_hub
 
 
@@ -58,14 +50,11 @@ class BotMessageResult:
 
 
 class WhatsAppBotEngine:
-    """M4 + Bonus #2/#4/#5: Annexure-A state machine, NLU, voice-notes, price lock, and UPI QR/UTR."""
+    """M4 + Bonus #2: Clean Annexure A WhatsApp state machine with Hinglish/Devanagari NLU."""
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
-        self.nlu = HinglishNLU(settings=self.settings)
-        self.stt = VoiceNoteTranscriber(settings=self.settings)
-        self.payment_service = PaymentService()
-        self.routing_service = DeliveryRoutingService()
+        self.nlu = HinglishNLU()
         self.handover_service = HandoverService(settings=self.settings)
 
     def handle_inbound(
@@ -74,33 +63,10 @@ class WhatsAppBotEngine:
         retailer: Retailer,
         conversation: Conversation,
         raw_body: str,
-        msg_type: str = "text",
-        msg_meta: dict[str, Any] | None = None,
         transport: WhatsAppTransport | None = None,
     ) -> list[dict[str, Any]]:
-        """Process one inbound WhatsApp event and dispatch replies via transport."""
+        """Process one inbound WhatsApp message and send reply via transport."""
         tx = transport or WhatsAppTransport(settings=self.settings)
-        meta = dict(msg_meta or {})
-        effective_text = raw_body.strip()
-
-        # Bonus #4: Voice-note speech-to-text -> identical bot flow.
-        if msg_type == "audio":
-            audio_bytes = meta.pop("audio_bytes", None)
-            stt_res = self.stt.transcribe(
-                transcript_hint=meta.get("transcript_hint") or effective_text,
-                audio_base64=meta.get("audio_base64"),
-                audio_bytes=audio_bytes if isinstance(audio_bytes, bytes) else None,
-                mime_type=meta.get("mime_type") or "audio/ogg",
-            )
-            if not stt_res.success or not stt_res.text:
-                msg = (
-                    "Voice note mila, lekin saaf samajh nahi aaya. Kripya text mein likhein (jaise 'DAP ka rate') ya 'agent' likhein."
-                    if retailer.language != "en"
-                    else "Received voice note, could not transcribe clearly. Please type (e.g. 'DAP rate') or reply 'agent'."
-                )
-                return self._send_all(db, tx, conversation, retailer, [BotMessageResult(body=msg)])
-            effective_text = stt_res.text
-
         products = db.scalars(select(Product).order_by(Product.id)).all()
         locations = db.scalars(select(Location).order_by(Location.id)).all()
 
@@ -108,21 +74,11 @@ class WhatsAppBotEngine:
             db=db,
             retailer=retailer,
             conversation=conversation,
-            text=effective_text,
+            text=raw_body.strip(),
             products=products,
             locations=locations,
             transport=tx,
         )
-        return self._send_all(db, tx, conversation, retailer, replies)
-
-    def _send_all(
-        self,
-        db: Session,
-        tx: WhatsAppTransport,
-        conversation: Conversation,
-        retailer: Retailer,
-        replies: list[BotMessageResult],
-    ) -> list[dict[str, Any]]:
         sent: list[dict[str, Any]] = []
         for item in replies:
             delivery = tx.send_text(
@@ -167,23 +123,21 @@ class WhatsAppBotEngine:
         # 1. Active Human Handover state
         # ------------------------------------------------------------------
         if state == "HUMAN_HANDOVER":
-            # Allow retailer to exit back to automated menu if they explicitly ask for bot/menu.
             if text.strip().lower() in {"bot", "menu", "0"}:
                 conversation.state = "IDLE"
                 conversation.updated_at = utcnow()
-                return [self._catalog_menu_reply(products, hi, ctx)]
+                return [self._catalog_menu_reply(products, hi, ctx, conversation)]
             if nlu.intent == "ORDER_STATUS":
                 return [BotMessageResult(body=self._format_order_status(db, retailer, hi))]
             if nlu.intent == "REQUEST_AGENT" or (nlu.intent == "SELECT_OPTION" and nlu.option_number in {2, 3}):
                 assigned = db.get(Agent, conversation.agent_id) if conversation.agent_id else None
                 agent_name = assigned.name if assigned else "Gramik Agent"
                 msg = (
-                    f"Aap pehle se {agent_name} ke queue mein hain. Wo jaldi reply karenge. (Bot menu ke liye 'bot' likhein)"
+                    f"Aap pehle se {agent_name} ke queue mein hain. Wo jaldi reply karenge. (Menu ke liye 'bot' likhein)"
                     if hi
                     else f"You are already connected with {agent_name}. They will reply shortly. (Type 'bot' for menu)"
                 )
                 return [BotMessageResult(body=msg, metadata={"handover": True})]
-            # Keep message in agent's queue and notify live console without interrupting!
             realtime_hub.broadcast_sync(
                 "agent_queue_update",
                 {"conversation_id": conversation.id, "retailer_id": retailer.id, "agent_id": conversation.agent_id},
@@ -205,7 +159,7 @@ class WhatsAppBotEngine:
                 conversation.state = "ONBOARD_SHOP"
                 conversation.updated_at = utcnow()
                 return [BotMessageResult(body="Great! Please send your shop name.")]
-            if nlu.option_number == 1 or "hin" in low or low in {"1", "hi"}:
+            if nlu.option_number == 1 or "hin" in low or low == "hi":
                 retailer.language = "hi"
                 conversation.state = "ONBOARD_SHOP"
                 conversation.updated_at = utcnow()
@@ -225,11 +179,7 @@ class WhatsAppBotEngine:
                 retailer.owner_name = shop.split()[0]
             conversation.state = "ONBOARD_PINCODE"
             conversation.updated_at = utcnow()
-            return [
-                BotMessageResult(
-                    body="Pin code bhejein." if hi else "Please send your 6-digit PIN code."
-                )
-            ]
+            return [BotMessageResult(body="Pin code bhejein." if hi else "Please send your 6-digit PIN code.")]
 
         if state == "ONBOARD_PINCODE":
             pin = extract_pin_code(text)
@@ -244,11 +194,8 @@ class WhatsAppBotEngine:
             loc = self._resolve_location_from_pin(pin, locations)
             retailer.pin_code = pin
             retailer.district = loc.district
-            retailer.lat = loc.lat
-            retailer.lng = loc.lng
             retailer.onboarded = True
             if not retailer.preferred_skus:
-                # Default starter subscriptions so cluster alerts work right after onboarding.
                 retailer.preferred_skus = [p.id for p in products if p.comparable_group in {"DAP_50KG", "UREA_45KG"}][:3]
             db.flush()
             ClusteringService(self.settings).sync_retailer_clusters(db)
@@ -259,7 +206,7 @@ class WhatsAppBotEngine:
                     BotMessageResult(
                         body=(
                             f"Dhanyavaad {retailer.shop_name}! ({loc.district} hub jud gaya).\n"
-                            "Kisi bhi product ka rate poochhein (jaise 'DAP ka rate') ya:\n"
+                            "Rate ke liye product naam likhein (jaise 'DAP ka rate') ya:\n"
                             "2. Aur products 3. Agent se baat karein"
                         )
                     )
@@ -275,83 +222,22 @@ class WhatsAppBotEngine:
             ]
 
         # ------------------------------------------------------------------
-        # 3. Global Post-Onboarding Commands (Status, Agent, UTR, COD, Pay)
+        # 3. Global Post-Onboarding Commands
         # ------------------------------------------------------------------
         if nlu.intent == "ORDER_STATUS":
             return [BotMessageResult(body=self._format_order_status(db, retailer, hi))]
 
         if nlu.intent == "REQUEST_AGENT":
-            res = self.handover_service.escalate(
-                db=db,
-                retailer=retailer,
-                conversation=conversation,
-                reason="retailer_requested_agent",
-                transport=transport,
-                send_notice=False,
-            )
-            return [
-                BotMessageResult(
-                    body=res.bot_notice,
-                    metadata={"handover": True, "is_load_balanced": res.is_load_balanced},
-                )
-            ]
-
-        if nlu.intent == "UTR_SUBMITTED" and nlu.utr_number:
-            return self._handle_utr_submission(db, retailer, conversation, nlu.utr_number, hi)
-
-        if nlu.intent == "COD_REQUEST":
-            order_id = ctx.get("last_order_id")
-            order = self.payment_service.mark_cod(db, retailer.id, order_id=order_id)
-            if order is not None:
-                stop = self.routing_service.assign_order_to_route(db, order)
-                route = db.get(DeliveryRoute, stop.route_id)
-                conversation.state = "IDLE"
-                conversation.updated_at = utcnow()
-                realtime_hub.broadcast_sync("route_updated", {"order_id": order.id, "route_id": stop.route_id})
-                msg = (
-                    f"Order #{order.order_number} COD/Credit par confirm ho gaya.\n"
-                    f"Dispatch Route: {route.route_code if route else 'Planned'} · ETA: {stop.eta_window}.\n"
-                    "Status ke liye 'status' likhein."
-                    if hi
-                    else f"Order #{order.order_number} set to COD/Credit.\nRoute: {route.route_code if route else 'Planned'} · ETA: {stop.eta_window}."
-                )
-                return [BotMessageResult(body=msg)]
-
-        if nlu.intent == "PAY_REQUEST":
-            order = db.scalar(
-                select(Order).where(Order.retailer_id == retailer.id).order_by(Order.id.desc())
-            )
-            if order is not None:
-                return [self._build_qr_reply(db, order, retailer, conversation, hi)]
+            return [self._escalate(db, retailer, conversation, "retailer_requested_agent", transport)]
 
         # ------------------------------------------------------------------
-        # 4. State-Specific Flows (Alert, Rate, Cart, Quantity, Menu)
+        # 4. State-Specific Flows (Price Alert, Rate View, Menu, Order)
         # ------------------------------------------------------------------
         if state == "PRICE_ALERT_SENT":
             if nlu.intent == "SELECT_OPTION" and nlu.option_number == 1:
                 return self._start_order_qty_flow(db, retailer, conversation, ctx, hi)
-            # Let explicit SKU rate queries and explicit SKU orders proceed cleanly instead of hijacking to agent.
             if not (nlu.intent in {"RATE_QUERY", "PLACE_ORDER"} and nlu.sku_id):
-                if (nlu.intent == "SELECT_OPTION" and nlu.option_number == 2) or nlu.intent in {
-                    "UNKNOWN",
-                    "GREETING",
-                    "RATE_QUERY",
-                    "PLACE_ORDER",
-                }:
-                    res = self.handover_service.escalate(
-                        db=db,
-                        retailer=retailer,
-                        conversation=conversation,
-                        reason="replied_to_price_alert",
-                        transport=transport,
-                        send_notice=False,
-                    )
-                    return [
-                        BotMessageResult(
-                            body=res.bot_notice,
-                            metadata={"handover": True, "is_load_balanced": res.is_load_balanced},
-                        )
-                    ]
+                return [self._escalate(db, retailer, conversation, "replied_to_price_alert", transport)]
 
         if state == "VIEWING_RATE" and nlu.intent == "SELECT_OPTION":
             if nlu.option_number == 1:
@@ -359,20 +245,7 @@ class WhatsAppBotEngine:
             if nlu.option_number == 2:
                 return [self._catalog_menu_reply(products, hi, ctx, conversation)]
             if nlu.option_number == 3:
-                res = self.handover_service.escalate(
-                    db=db,
-                    retailer=retailer,
-                    conversation=conversation,
-                    reason="rate_menu_option_3",
-                    transport=transport,
-                    send_notice=False,
-                )
-                return [
-                    BotMessageResult(
-                        body=res.bot_notice,
-                        metadata={"handover": True, "is_load_balanced": res.is_load_balanced},
-                    )
-                ]
+                return [self._escalate(db, retailer, conversation, "rate_menu_option_3", transport)]
 
         if state == "CATALOG_MENU" and nlu.intent == "SELECT_OPTION" and nlu.option_number:
             menu_sku_ids = list(ctx.get("menu_sku_ids") or [])
@@ -385,7 +258,17 @@ class WhatsAppBotEngine:
         if state == "ORDER_QTY":
             qty = nlu.option_number if (nlu.intent == "SELECT_OPTION" and nlu.option_number) else nlu.qty
             if qty and 1 <= qty <= 5000:
-                return self._create_cart_with_price_lock(db, retailer, conversation, ctx, qty, products, hi)
+                return self._create_cart(db, retailer, conversation, ctx, qty, products, locations, hi)
+            if text.strip().lower() in {"cancel", "nahi", "3"}:
+                conversation.state = "IDLE"
+                conversation.updated_at = utcnow()
+                return [
+                    BotMessageResult(
+                        body="Order cancel ho gaya. Naye rate ke liye product naam likhein."
+                        if hi
+                        else "Order cancelled. Type any product name for live rates."
+                    )
+                ]
             if nlu.intent not in {"RATE_QUERY", "LIST_PRODUCTS", "PLACE_ORDER"}:
                 return [
                     BotMessageResult(
@@ -396,13 +279,14 @@ class WhatsAppBotEngine:
                 ]
 
         if state == "ORDER_CONFIRM":
-            if nlu.intent == "SELECT_OPTION" and nlu.option_number == 1 or text.strip().lower() in {"confirm", "yes", "ok", "haan"}:
-                return self._confirm_order_and_send_qr(db, retailer, conversation, ctx, products, hi)
-            if nlu.intent == "SELECT_OPTION" and nlu.option_number == 2 or "edit" in text.strip().lower():
+            low = text.strip().lower()
+            if (nlu.intent == "SELECT_OPTION" and nlu.option_number == 1) or low in {"confirm", "yes", "ok", "haan"}:
+                return self._confirm_order(db, retailer, conversation, ctx, products, locations, hi)
+            if (nlu.intent == "SELECT_OPTION" and nlu.option_number == 2) or "edit" in low:
                 conversation.state = "ORDER_QTY"
                 conversation.updated_at = utcnow()
                 return [BotMessageResult(body="Kitne bag?" if hi else "How many bags?")]
-            if nlu.intent == "SELECT_OPTION" and nlu.option_number == 3 or "cancel" in text.strip().lower():
+            if (nlu.intent == "SELECT_OPTION" and nlu.option_number == 3) or "cancel" in low:
                 conversation.state = "IDLE"
                 ctx.pop("pending_qty", None)
                 conversation.context_json = ctx
@@ -415,24 +299,8 @@ class WhatsAppBotEngine:
                     )
                 ]
 
-        if state == "AWAITING_UTR":
-            # Accept plain digits even with spaces like "4356 1298 0123"
-            digits_only = re.sub(r"\D", "", text)
-            if len(digits_only) == 12:
-                return self._handle_utr_submission(db, retailer, conversation, digits_only, hi)
-            if nlu.intent == "SELECT_OPTION":
-                return [
-                    BotMessageResult(
-                        body=(
-                            "Payment complete karne ke liye 12-digit UTR number bhejein, 'cod' likhein, ya 'status' / 'agent' / naya product naam likhein."
-                            if hi
-                            else "To finish payment, send your 12-digit UTR number, reply 'cod', or type 'status' / 'agent' / any product name."
-                        )
-                    )
-                ]
-
         # ------------------------------------------------------------------
-        # 5. General Intents (Place Order, Rate Query, Catalog List, Greeting)
+        # 5. General Intents (Place Order, Rate Query, Catalog, Greeting)
         # ------------------------------------------------------------------
         if nlu.intent == "PLACE_ORDER" and nlu.sku_id:
             loc = self._resolve_retailer_location(retailer, locations)
@@ -440,7 +308,7 @@ class WhatsAppBotEngine:
             ctx["active_location_id"] = loc.id
             self._attach_cluster_to_ctx(db, nlu.sku_id, loc.id, ctx)
             if nlu.qty:
-                return self._create_cart_with_price_lock(db, retailer, conversation, ctx, nlu.qty, products, hi)
+                return self._create_cart(db, retailer, conversation, ctx, nlu.qty, products, locations, hi)
             return self._start_order_qty_flow(db, retailer, conversation, ctx, hi)
 
         if nlu.intent == "RATE_QUERY" and nlu.sku_id:
@@ -452,20 +320,7 @@ class WhatsAppBotEngine:
         if nlu.intent == "SELECT_OPTION" and nlu.option_number in {2, 3} and state == "IDLE":
             if nlu.option_number == 2:
                 return [self._catalog_menu_reply(products, hi, ctx, conversation)]
-            res = self.handover_service.escalate(
-                db=db,
-                retailer=retailer,
-                conversation=conversation,
-                reason="idle_option_3",
-                transport=transport,
-                send_notice=False,
-            )
-            return [
-                BotMessageResult(
-                    body=res.bot_notice,
-                    metadata={"handover": True, "is_load_balanced": res.is_load_balanced},
-                )
-            ]
+            return [self._escalate(db, retailer, conversation, "idle_option_3", transport)]
 
         if nlu.intent == "GREETING":
             ctx["unknown_count"] = 0
@@ -477,7 +332,7 @@ class WhatsAppBotEngine:
                     BotMessageResult(
                         body=(
                             f"Namaste {retailer.shop_name or retailer.owner_name}! ({retailer.district})\n"
-                            "Kisi bhi khad/beej ka rate poochhein (jaise 'DAP ka rate') ya:\n"
+                            "Kisi bhi product ka rate poochhein (jaise 'DAP ka rate') ya:\n"
                             "2. Aur products 3. Agent se baat karein"
                         )
                     )
@@ -493,7 +348,7 @@ class WhatsAppBotEngine:
             ]
 
         # ------------------------------------------------------------------
-        # 6. Safe Fallback -> Escalate on repeated ambiguity (M6)
+        # 6. Safe Fallback -> Escalate to cluster agent after 2 misses (M6)
         # ------------------------------------------------------------------
         unknown_count = int(ctx.get("unknown_count", 0)) + 1
         ctx["unknown_count"] = unknown_count
@@ -501,26 +356,13 @@ class WhatsAppBotEngine:
         if unknown_count >= 2:
             ctx["unknown_count"] = 0
             conversation.context_json = ctx
-            res = self.handover_service.escalate(
-                db=db,
-                retailer=retailer,
-                conversation=conversation,
-                reason="bot_unable_to_answer",
-                transport=transport,
-                send_notice=False,
-            )
-            return [
-                BotMessageResult(
-                    body=res.bot_notice,
-                    metadata={"handover": True, "is_load_balanced": res.is_load_balanced},
-                )
-            ]
+            return [self._escalate(db, retailer, conversation, "bot_unable_to_answer", transport)]
 
         if hi:
             return [
                 BotMessageResult(
                     body=(
-                        "Maaf kijiye, main samajh nahi paaya. Kripya product naam likhein (jaise 'DAP ka rate' ya 'Urea'),\n"
+                        "Maaf kijiye, samajh nahi aaya. Product naam likhein (jaise 'DAP ka rate' ya 'Urea'),\n"
                         "2. Aur products 3. Agent se baat karein"
                     )
                 )
@@ -533,6 +375,24 @@ class WhatsAppBotEngine:
                 )
             )
         ]
+
+    def _escalate(
+        self,
+        db: Session,
+        retailer: Retailer,
+        conversation: Conversation,
+        reason: str,
+        transport: WhatsAppTransport,
+    ) -> BotMessageResult:
+        res = self.handover_service.escalate(
+            db=db,
+            retailer=retailer,
+            conversation=conversation,
+            reason=reason,
+            transport=transport,
+            send_notice=False,
+        )
+        return BotMessageResult(body=res.bot_notice, metadata={"handover": True})
 
     def _reply_with_rate(
         self,
@@ -550,13 +410,11 @@ class WhatsAppBotEngine:
             return [BotMessageResult(body="Product nahi mila." if hi else "Product not found.")]
 
         loc = self._resolve_retailer_location(retailer, locations)
-        pc = db.scalar(
-            select(PriceCurrent).where(PriceCurrent.sku_id == prod.id, PriceCurrent.location_id == loc.id)
-        )
+        pc = db.scalar(select(PriceCurrent).where(PriceCurrent.sku_id == prod.id, PriceCurrent.location_id == loc.id))
         price_val = float(pc.price) if pc is not None else float(prod.base_price)
         updated_at = pc.updated_at if pc is not None else utcnow()
 
-        # Track SKU in retailer's preferences for targeted future price alerts.
+        # Subscribe retailer to this product for future targeted cluster price alerts.
         prefs = list(retailer.preferred_skus or [])
         if prod.id not in prefs:
             prefs.append(prod.id)
@@ -573,18 +431,16 @@ class WhatsAppBotEngine:
         conversation.updated_at = utcnow()
 
         unit_label = "bag" if prod.pack_size >= 25 else prod.unit
-        if hi:
-            body = (
-                f"{prod.name} - Rs. {_fmt_inr(price_val)}/{unit_label} - Stock: {prod.stock_status}\n"
-                f"Rate updated: {_fmt_ist(updated_at)} ({loc.district})\n"
-                "1. Order karein 2. Aur products 3. Agent se baat karein"
-            )
-        else:
-            body = (
-                f"{prod.name} - Rs. {_fmt_inr(price_val)}/{unit_label} - Stock: {prod.stock_status}\n"
-                f"Rate updated: {_fmt_ist(updated_at)} ({loc.district})\n"
-                "1. Order now 2. More products 3. Talk to agent"
-            )
+        menu_line = (
+            "1. Order karein 2. Aur products 3. Agent se baat karein"
+            if hi
+            else "1. Order now 2. More products 3. Talk to agent"
+        )
+        body = (
+            f"{prod.name} - Rs. {_fmt_inr(price_val)}/{unit_label} - Stock: {prod.stock_status}\n"
+            f"Rate updated: {_fmt_ist(updated_at)} ({loc.district})\n"
+            f"{menu_line}"
+        )
         return [BotMessageResult(body=body)]
 
     def _start_order_qty_flow(
@@ -602,15 +458,12 @@ class WhatsAppBotEngine:
         if not ctx.get("active_location_id"):
             loc = self._resolve_retailer_location(retailer, db.scalars(select(Location)).all())
             ctx["active_location_id"] = loc.id
-
-        # Acquire/refresh 30-min PriceLock right when retailer taps "1. Order karein" (Bonus #5).
-        self._get_or_create_price_lock(db, retailer.id, int(ctx["active_sku_id"]), int(ctx["active_location_id"]))
         conversation.context_json = ctx
         conversation.state = "ORDER_QTY"
         conversation.updated_at = utcnow()
         return [BotMessageResult(body="Kitne bag?" if hi else "How many bags/units?")]
 
-    def _create_cart_with_price_lock(
+    def _create_cart(
         self,
         db: Session,
         retailer: Retailer,
@@ -618,63 +471,47 @@ class WhatsAppBotEngine:
         ctx: dict[str, Any],
         qty: int,
         products: list[Product],
+        locations: list[Location],
         hi: bool,
     ) -> list[BotMessageResult]:
         sku_id = int(ctx.get("active_sku_id") or products[0].id)
-        loc_id = int(ctx.get("active_location_id") or self._resolve_retailer_location(retailer, db.scalars(select(Location)).all()).id)
+        loc_id = int(ctx.get("active_location_id") or self._resolve_retailer_location(retailer, locations).id)
         prod = next((p for p in products if p.id == sku_id), products[0])
 
-        lock = self._get_or_create_price_lock(db, retailer.id, sku_id, loc_id)
-        unit_price = float(lock.locked_price)
+        pc = db.scalar(select(PriceCurrent).where(PriceCurrent.sku_id == sku_id, PriceCurrent.location_id == loc_id))
+        unit_price = float(pc.price) if pc is not None else float(prod.base_price)
         total = unit_price * qty
-        mins_left = max(1, int((_as_utc(lock.expires_at) - utcnow()).total_seconds() // 60))
 
         ctx["active_sku_id"] = sku_id
         ctx["active_location_id"] = loc_id
         ctx["pending_qty"] = qty
-        ctx["price_lock_id"] = lock.id
-        conversation.context_json = dict(ctx)
+        ctx["quoted_price"] = unit_price
+        conversation.context_json = ctx
         conversation.state = "ORDER_CONFIRM"
         conversation.updated_at = utcnow()
 
-        if hi:
-            body = (
-                f"Cart: {prod.name} x {qty} = Rs. {_fmt_inr(total)} "
-                f"(Rate locked {mins_left}m).\n"
-                "1. Confirm 2. Edit 3. Cancel"
-            )
-        else:
-            body = (
-                f"Cart: {prod.name} x {qty} = Rs. {_fmt_inr(total)} "
-                f"(Rate locked {mins_left}m).\n"
-                "1. Confirm 2. Edit 3. Cancel"
-            )
-        return [BotMessageResult(body=body)]
+        confirm_line = "1. Confirm 2. Edit 3. Cancel"
+        return [BotMessageResult(body=f"Cart: {prod.name} x {qty} = Rs. {_fmt_inr(total)}. {confirm_line}")]
 
-    def _confirm_order_and_send_qr(
+    def _confirm_order(
         self,
         db: Session,
         retailer: Retailer,
         conversation: Conversation,
         ctx: dict[str, Any],
         products: list[Product],
+        locations: list[Location],
         hi: bool,
     ) -> list[BotMessageResult]:
         sku_id = int(ctx.get("active_sku_id") or products[0].id)
-        loc_id = int(ctx.get("active_location_id") or self._resolve_retailer_location(retailer, db.scalars(select(Location)).all()).id)
+        loc_id = int(ctx.get("active_location_id") or self._resolve_retailer_location(retailer, locations).id)
         qty = int(ctx.get("pending_qty") or 1)
-        lock_id = ctx.get("price_lock_id")
 
-        lock = db.get(PriceLock, int(lock_id)) if lock_id else None
-        now = utcnow()
-        if lock is not None and lock.status == "active" and _as_utc(lock.expires_at) >= now:
-            unit_price = Decimal(str(lock.locked_price))
-            lock.status = "used"
+        pc = db.scalar(select(PriceCurrent).where(PriceCurrent.sku_id == sku_id, PriceCurrent.location_id == loc_id))
+        if pc is not None:
+            unit_price = Decimal(str(pc.price))
         else:
-            pc = db.scalar(
-                select(PriceCurrent).where(PriceCurrent.sku_id == sku_id, PriceCurrent.location_id == loc_id)
-            )
-            unit_price = Decimal(str(pc.price)) if pc is not None else Decimal("1350.00")
+            unit_price = Decimal(str(ctx.get("quoted_price") or "1350.00"))
 
         total = unit_price * qty
         seq = (db.scalar(select(func.count(Order.id))) or 0) + 1024
@@ -683,13 +520,12 @@ class WhatsAppBotEngine:
             seq += 1
             order_number = f"GRM-{seq}"
 
+        now = utcnow()
         order = Order(
             order_number=order_number,
             retailer_id=retailer.id,
             location_id=loc_id,
-            price_lock_id=lock.id if lock else None,
             status="confirmed",
-            payment_status="awaiting_payment",
             total=total,
             created_at=now,
         )
@@ -698,126 +534,23 @@ class WhatsAppBotEngine:
         db.add(OrderItem(order_id=order.id, sku_id=sku_id, qty=qty, unit_price=unit_price))
         db.flush()
 
-        # Assign Dark-Store delivery route immediately so tracking is ready.
-        self.routing_service.assign_order_to_route(db, order)
-
         ctx["last_order_id"] = order.id
         ctx.pop("pending_qty", None)
+        ctx.pop("quoted_price", None)
         conversation.context_json = ctx
-        conversation.state = "AWAITING_UTR"
+        conversation.state = "IDLE"
         conversation.updated_at = now
 
-        # 1) Exact Annexure A2 confirmation message
-        confirm_msg = BotMessageResult(
-            body=(
-                f"Order #{order.order_number} place ho gaya. Status ke liye 'status' likhein."
-                if hi
-                else f"Order #{order.order_number} placed. Type 'status' to track."
-            )
-        )
-        # 2) Sandbox UPI QR Payment Card (Extension)
-        qr_msg = self._build_qr_reply(db, order, retailer, conversation, hi)
         realtime_hub.broadcast_sync(
             "order_created",
             {"order_id": order.id, "order_number": order.order_number, "retailer_id": retailer.id, "total": float(total)},
         )
-        return [confirm_msg, qr_msg]
-
-    def _build_qr_reply(
-        self,
-        db: Session,
-        order: Order,
-        retailer: Retailer,
-        conversation: Conversation,
-        hi: bool,
-    ) -> BotMessageResult:
-        txn = self.payment_service.create_or_get_payment_for_order(db, order, retailer)
-        conversation.state = "AWAITING_UTR"
-        conversation.updated_at = utcnow()
         body = (
-            f"Sandbox UPI Payment · Order #{order.order_number}\n"
-            f"Amount: Rs. {_fmt_inr(float(order.total))} · UPI: {txn.upi_vpa}\n"
-            "QR scan karke 12-digit UTR number bhejein (ya 'cod' likhein)."
+            f"Order #{order.order_number} place ho gaya. Status ke liye 'status' likhein."
             if hi
-            else f"Sandbox UPI Payment · Order #{order.order_number}\n"
-            f"Amount: Rs. {_fmt_inr(float(order.total))} · UPI: {txn.upi_vpa}\n"
-            "Scan QR and send your 12-digit UTR number (or reply 'cod')."
+            else f"Order #{order.order_number} placed. Type 'status' to check order status."
         )
-        return BotMessageResult(
-            body=body,
-            msg_type="qr_payment",
-            metadata={
-                "payment_id": txn.id,
-                "order_id": order.id,
-                "order_number": order.order_number,
-                "amount": float(order.total),
-                "upi_uri": txn.upi_uri,
-                "qr_svg": txn.qr_svg,
-                "sandbox_only": True,
-            },
-        )
-
-    def _handle_utr_submission(
-        self,
-        db: Session,
-        retailer: Retailer,
-        conversation: Conversation,
-        utr_number: str,
-        hi: bool,
-    ) -> list[BotMessageResult]:
-        ctx = dict(conversation.context_json or {})
-        txn, order, err = self.payment_service.submit_utr(
-            db=db,
-            retailer_id=retailer.id,
-            utr_number=utr_number,
-            order_id=ctx.get("last_order_id"),
-        )
-        if err == "duplicate_utr":
-            return [
-                BotMessageResult(
-                    body="Ye UTR number pehle se kisi aur order par use ho chuka hai. Sahi 12-digit UTR bhejein."
-                    if hi
-                    else "This UTR number was already used on another order. Please send a valid 12-digit UTR."
-                )
-            ]
-        if err == "no_pending_order" or txn is None or order is None:
-            return [
-                BotMessageResult(
-                    body="Abhi koi pending payment order nahi mila. Naya order karne ke liye product naam likhein."
-                    if hi
-                    else "No pending payment order found. Type a product name to start a new order."
-                )
-            ]
-
-        # Escalate UTR to cluster agent queue so the agent can review & click Verify UTR!
-        self.handover_service.escalate(
-            db=db,
-            retailer=retailer,
-            conversation=conversation,
-            reason=f"utr_verification:{utr_number}",
-            send_notice=False,
-        )
-        realtime_hub.broadcast_sync(
-            "payment_updated",
-            {
-                "payment_id": txn.id,
-                "order_id": order.id,
-                "order_number": order.order_number,
-                "utr_number": utr_number,
-                "status": txn.status,
-            },
-        )
-        return [
-            BotMessageResult(
-                body=(
-                    f"UTR {utr_number} Order #{order.order_number} ke liye mil gaya.\n"
-                    "Sales agent abhi verify karke dispatch confirm karenge. Status ke liye 'status' likhein."
-                    if hi
-                    else f"UTR {utr_number} received for Order #{order.order_number}.\n"
-                    "Your sales agent will verify and confirm dispatch shortly."
-                )
-            )
-        ]
+        return [BotMessageResult(body=body)]
 
     def _catalog_menu_reply(
         self,
@@ -826,7 +559,6 @@ class WhatsAppBotEngine:
         ctx: dict[str, Any],
         conversation: Conversation | None = None,
     ) -> BotMessageResult:
-        # Pick 6 popular diverse SKUs across categories for clean low-end phone readability.
         featured: list[Product] = []
         seen_groups: set[str] = set()
         for p in products:
@@ -852,70 +584,15 @@ class WhatsAppBotEngine:
                 if hi
                 else "You have no orders yet. Type 'DAP rate' to check rates."
             )
-        stop = db.scalar(select(DeliveryStop).where(DeliveryStop.order_id == order.id))
-        route = db.get(DeliveryRoute, stop.route_id) if stop else None
-        store = db.get(Location, route.dark_store_id) if route else db.get(Location, order.location_id)
-        route_info = (
-            f"\nDark Store: {store.name if store else 'UP Hub'}\n"
-            f"Route: {route.route_code} (Stop #{stop.stop_sequence}) · {route.vehicle_type}\n"
-            f"ETA: {stop.eta_window}"
-            if stop and route
-            else ""
+        store = db.get(Location, order.location_id)
+        items_text = ", ".join(
+            f"{item.product.name} x {item.qty}" for item in order.items if item.product is not None
         )
-        if hi:
-            return (
-                f"Order #{order.order_number}: {order.status.upper()} | Total: Rs. {_fmt_inr(float(order.total))}\n"
-                f"Payment: {order.payment_status}"
-                f"{route_info}"
-            )
         return (
-            f"Order #{order.order_number}: {order.status.upper()} | Total: Rs. {_fmt_inr(float(order.total))}\n"
-            f"Payment: {order.payment_status}"
-            f"{route_info}"
+            f"Order #{order.order_number}: {order.status.upper()}\n"
+            f"{items_text + ' · ' if items_text else ''}Total: Rs. {_fmt_inr(float(order.total))}\n"
+            f"Hub: {store.name if store else retailer.district}"
         )
-
-    def _get_or_create_price_lock(
-        self,
-        db: Session,
-        retailer_id: int,
-        sku_id: int,
-        location_id: int,
-    ) -> PriceLock:
-        now = utcnow()
-        active_lock = db.scalar(
-            select(PriceLock)
-            .where(
-                PriceLock.retailer_id == retailer_id,
-                PriceLock.sku_id == sku_id,
-                PriceLock.location_id == location_id,
-                PriceLock.status == "active",
-            )
-            .order_by(PriceLock.id.desc())
-        )
-        if active_lock is not None and _as_utc(active_lock.expires_at) > now:
-            return active_lock
-
-        pc = db.scalar(
-            select(PriceCurrent).where(PriceCurrent.sku_id == sku_id, PriceCurrent.location_id == location_id)
-        )
-        if pc is not None:
-            price = Decimal(str(pc.price))
-        else:
-            prod = db.get(Product, sku_id)
-            price = Decimal(str(prod.base_price)) if prod else Decimal("1350.00")
-
-        lock = PriceLock(
-            retailer_id=retailer_id,
-            sku_id=sku_id,
-            location_id=location_id,
-            locked_price=price,
-            status="active",
-            locked_at=now,
-            expires_at=now + timedelta(minutes=self.settings.price_lock_minutes),
-        )
-        db.add(lock)
-        db.flush()
-        return lock
 
     def _attach_cluster_to_ctx(self, db: Session, sku_id: int, location_id: int, ctx: dict[str, Any]) -> None:
         cm = db.scalar(
@@ -929,7 +606,6 @@ class WhatsAppBotEngine:
         for loc in locations:
             if pin in (loc.pin_codes or []):
                 return loc
-        # Match by 3-digit postal prefix (225=Barabanki, 226=Lucknow, 261=Sitapur, 241=Hardoi)
         prefix = pin[:3]
         for loc in locations:
             if any(p.startswith(prefix) for p in (loc.pin_codes or [])):

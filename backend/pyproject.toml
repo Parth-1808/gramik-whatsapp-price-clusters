@@ -12,18 +12,13 @@ dependencies = [
     "python-dotenv>=1.0.1",
     "python-multipart>=0.0.18",
     "httpx>=0.28.0",
-    "structlog>=24.4.0",
     "SQLAlchemy>=2.0.36",
-    "alembic>=1.14.0",
     "psycopg[binary]>=3.2.0",
-    "supabase>=2.11.0",
     "numpy>=2.1.0",
     "scipy>=1.14.0",
     "scikit-learn>=1.6.0",
     "rapidfuzz>=3.10.0",
     "APScheduler>=3.10.4",
-    "qrcode>=8.0",
-    "pillow>=10.0.0",
 ]
 
 [project.optional-dependencies]

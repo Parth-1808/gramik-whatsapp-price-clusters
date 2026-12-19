@@ -93,7 +93,7 @@ class OutboundDeliveryResult:
 
 
 class WhatsAppTransport:
-    """Unified outbound transport supporting built-in Simulator and real Meta Cloud API."""
+    """Unified outbound transport supporting built-in Simulator and real Meta Cloud API text."""
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
@@ -111,7 +111,7 @@ class WhatsAppTransport:
         auto_flush: bool = True,
         broadcast: bool = True,
     ) -> OutboundDeliveryResult:
-        """Persist outbound message, send via Meta API if configured, and broadcast via WebSocket."""
+        """Persist outbound message, send via Meta API if enabled, and broadcast via WebSocket."""
         meta_payload = dict(metadata or {})
         wa_message_id = f"wamid.sim.{uuid.uuid4().hex[:20]}"
         delivered = True
@@ -122,17 +122,10 @@ class WhatsAppTransport:
             and self.settings.whatsapp_phone_number_id
             and self.settings.whatsapp_access_token
         ):
-            if msg_type == "qr_payment" and meta_payload.get("upi_uri"):
-                wa_message_id, delivered, meta_err = self._send_meta_qr_image(
-                    to_phone=retailer.phone,
-                    caption=body,
-                    upi_uri=str(meta_payload["upi_uri"]),
-                )
-            else:
-                wa_message_id, delivered, meta_err = self._send_meta_cloud_message(
-                    to_phone=retailer.phone,
-                    body=body,
-                )
+            wa_message_id, delivered, meta_err = self._send_meta_cloud_message(
+                to_phone=retailer.phone,
+                body=body,
+            )
             if meta_err:
                 meta_payload["meta_error"] = meta_err
 
@@ -203,8 +196,7 @@ class WhatsAppTransport:
             with httpx.Client(timeout=10.0) as client:
                 resp = client.post(url, headers=headers, json=payload)
             if resp.status_code < 300:
-                data = resp.json()
-                messages = data.get("messages") or []
+                messages = resp.json().get("messages") or []
                 wamid = messages[0].get("id") if messages else f"wamid.meta.{uuid.uuid4().hex[:16]}"
                 return wamid, True, None
             logger.warning("Meta WhatsApp API returned %s: %s", resp.status_code, resp.text)
@@ -212,83 +204,6 @@ class WhatsAppTransport:
         except Exception as exc:
             logger.exception("Meta WhatsApp API request failed")
             return f"wamid.meta_err.{uuid.uuid4().hex[:14]}", False, str(exc)[:200]
-
-    def _send_meta_qr_image(
-        self,
-        to_phone: str,
-        caption: str,
-        upi_uri: str,
-    ) -> tuple[str, bool, str | None]:
-        """Upload PNG UPI QR to Meta Media API and dispatch as a real WhatsApp image message."""
-        from app.services.payment import generate_upi_qr_png_bytes
-
-        base_url = (
-            f"https://graph.facebook.com/{self.settings.whatsapp_api_version}/"
-            f"{self.settings.whatsapp_phone_number_id}"
-        )
-        auth_headers = {"Authorization": f"Bearer {self.settings.whatsapp_access_token}"}
-
-        try:
-            png_bytes = generate_upi_qr_png_bytes(upi_uri)
-            with httpx.Client(timeout=15.0) as client:
-                media_resp = client.post(
-                    f"{base_url}/media",
-                    headers=auth_headers,
-                    data={"messaging_product": "whatsapp", "type": "image/png"},
-                    files={"file": ("gramik_upi_qr.png", png_bytes, "image/png")},
-                )
-                if media_resp.status_code >= 300:
-                    logger.warning("Meta Media upload failed %s: %s", media_resp.status_code, media_resp.text)
-                    return self._send_meta_cloud_message(to_phone, f"{caption}\nUPI Link: {upi_uri}")
-
-                media_id = media_resp.json().get("id")
-                if not media_id:
-                    return self._send_meta_cloud_message(to_phone, f"{caption}\nUPI Link: {upi_uri}")
-
-                msg_resp = client.post(
-                    f"{base_url}/messages",
-                    headers={**auth_headers, "Content-Type": "application/json"},
-                    json={
-                        "messaging_product": "whatsapp",
-                        "recipient_type": "individual",
-                        "to": to_phone.lstrip("+"),
-                        "type": "image",
-                        "image": {"id": media_id, "caption": caption[:1024]},
-                    },
-                )
-                if msg_resp.status_code < 300:
-                    messages = msg_resp.json().get("messages") or []
-                    wamid = messages[0].get("id") if messages else f"wamid.meta.{uuid.uuid4().hex[:16]}"
-                    return wamid, True, None
-                logger.warning("Meta Image message failed %s: %s", msg_resp.status_code, msg_resp.text)
-                return self._send_meta_cloud_message(to_phone, f"{caption}\nUPI Link: {upi_uri}")
-        except Exception as exc:
-            logger.exception("Meta QR image upload failed, falling back to text")
-            return self._send_meta_cloud_message(to_phone, f"{caption}\nUPI Link: {upi_uri} ({str(exc)[:60]})")
-
-    def download_meta_media(self, media_id: str) -> tuple[bytes, str] | None:
-        """Download inbound WhatsApp media (e.g. .ogg voice note) from Meta Graph API."""
-        if not self.settings.whatsapp_access_token or not media_id:
-            return None
-        auth_headers = {"Authorization": f"Bearer {self.settings.whatsapp_access_token}"}
-        meta_url = f"https://graph.facebook.com/{self.settings.whatsapp_api_version}/{media_id}"
-        try:
-            with httpx.Client(timeout=15.0) as client:
-                info_resp = client.get(meta_url, headers=auth_headers)
-                if info_resp.status_code >= 300:
-                    logger.warning("Meta media lookup failed %s: %s", info_resp.status_code, info_resp.text)
-                    return None
-                info = info_resp.json()
-                download_url = info.get("url")
-                mime_type = str(info.get("mime_type") or "audio/ogg")
-                if not download_url:
-                    return None
-                bin_resp = client.get(download_url, headers=auth_headers)
-                if bin_resp.status_code < 300:
-                    return bin_resp.content, mime_type
-        except Exception:
-            logger.exception("Failed downloading Meta media %s", media_id)
-        return None
 
 
 def get_or_create_retailer_conversation(
@@ -315,10 +230,9 @@ def get_or_create_retailer_conversation(
 
     conversation = db.scalar(select(Conversation).where(Conversation.retailer_id == retailer.id))
     if conversation is None:
-        initial_state = "IDLE" if retailer.onboarded else "NEW"
         conversation = Conversation(
             retailer_id=retailer.id,
-            state=initial_state,
+            state="IDLE" if retailer.onboarded else "NEW",
             context_json={},
             updated_at=utcnow(),
         )
