@@ -54,6 +54,9 @@ class Settings(BaseSettings):
     price_lock_minutes: int = Field(default=30, ge=1)
 
     # Optional AI / Voice-Note STT providers
+    sarvam_api_key: str = ""
+    sarvam_chat_model: str = "deepseekv4.1-flash-1214"
+    sarvam_stt_model: str = "saaras:v4"
     openai_api_key: str = ""
     gemini_api_key: str = ""
     stt_provider: str = "auto"

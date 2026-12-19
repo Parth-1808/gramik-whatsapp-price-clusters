@@ -250,12 +250,27 @@ class HinglishNLU:
             return NLUResult(intent="GREETING", confidence=0.92, raw_normalized=norm)
 
         # 6) Optional LLM structured extraction fallback when API key is configured
-        if self.settings.nlu_provider != "offline" and (self.settings.openai_api_key or self.settings.gemini_api_key):
+        if self.settings.nlu_provider != "offline" and (
+            self.settings.sarvam_api_key or self.settings.openai_api_key or self.settings.gemini_api_key
+        ):
             llm_res = self._try_llm_fallback(text, norm, products)
             if llm_res is not None:
                 return llm_res
 
         return NLUResult(intent="UNKNOWN", confidence=0.25, qty=qty, raw_normalized=norm)
+
+    @staticmethod
+    def _extract_json_object(raw_content: str) -> dict | None:
+        """Parse JSON object cleanly even if wrapped in thinking tags or markdown fences."""
+        cleaned = re.sub(r"<think>.*?</think>", "", raw_content, flags=re.DOTALL).strip()
+        fenced = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+        if not fenced:
+            return None
+        try:
+            parsed = json.loads(fenced.group(0))
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None
 
     def _try_llm_fallback(
         self,
@@ -266,15 +281,39 @@ class HinglishNLU:
         """Optional structured LLM intent parser validated strictly against catalog SKUs."""
         catalog_lines = ", ".join(f"{p.id}:{p.name}" for p in products[:28])
         prompt = (
-            "Classify this Indian agri-input retailer WhatsApp message into JSON with keys: "
+            "Classify this Indian agri-input retailer WhatsApp message (Hindi, Hinglish, or English) "
+            "into strict JSON only with keys: "
             "intent (RATE_QUERY|PLACE_ORDER|REQUEST_AGENT|ORDER_STATUS|LIST_PRODUCTS|UNKNOWN), "
             "sku_id (int or null from catalog), qty (int or null). "
             f"Catalog: [{catalog_lines}]. Message: {raw_text!r}"
         )
         try:
             content: str | None = None
-            if self.settings.openai_api_key:
-                with httpx.Client(timeout=5.0) as client:
+            provider_pref = (self.settings.nlu_provider or "auto").lower()
+
+            if self.settings.sarvam_api_key and provider_pref in {"auto", "sarvam", "deepseek"}:
+                with httpx.Client(timeout=8.0) as client:
+                    resp = client.post(
+                        "https://api.sarvam.ai/v2/chat/completions",
+                        headers={
+                            "api-subscription-key": self.settings.sarvam_api_key,
+                            "Content-Type": "application/json",
+                        },
+                        json={
+                            "model": self.settings.sarvam_chat_model or "deepseekv4.1-flash-1214",
+                            "messages": [
+                                {"role": "system", "content": "Return a single valid JSON object only."},
+                                {"role": "user", "content": prompt},
+                            ],
+                            "temperature": 0,
+                            "max_tokens": 180,
+                        },
+                    )
+                if resp.status_code < 300:
+                    content = resp.json()["choices"][0]["message"]["content"]
+
+            if not content and self.settings.openai_api_key and provider_pref in {"auto", "openai"}:
+                with httpx.Client(timeout=6.0) as client:
                     resp = client.post(
                         "https://api.openai.com/v1/chat/completions",
                         headers={"Authorization": f"Bearer {self.settings.openai_api_key}"},
@@ -287,12 +326,13 @@ class HinglishNLU:
                     )
                 if resp.status_code < 300:
                     content = resp.json()["choices"][0]["message"]["content"]
-            elif self.settings.gemini_api_key:
+
+            if not content and self.settings.gemini_api_key and provider_pref in {"auto", "gemini"}:
                 url = (
                     "https://generativelanguage.googleapis.com/v1beta/models/"
                     f"gemini-2.0-flash:generateContent?key={self.settings.gemini_api_key}"
                 )
-                with httpx.Client(timeout=5.0) as client:
+                with httpx.Client(timeout=6.0) as client:
                     resp = client.post(
                         url,
                         json={
@@ -305,7 +345,9 @@ class HinglishNLU:
 
             if not content:
                 return None
-            data = json.loads(content)
+            data = self._extract_json_object(content)
+            if not data:
+                return None
             valid_intents = {"RATE_QUERY", "PLACE_ORDER", "REQUEST_AGENT", "ORDER_STATUS", "LIST_PRODUCTS", "UNKNOWN"}
             intent = data.get("intent", "UNKNOWN")
             if intent not in valid_intents:

@@ -7,12 +7,15 @@ from collections.abc import Generator
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
 from app.db.base import get_db
-from app.db.models import Message, Retailer
+from app.db.models import Conversation, Message, Product, Retailer
 from app.main import create_app
+from app.services.nlu import HinglishNLU
+from app.services.stt import VoiceNoteTranscriber
 from scripts.seed_data import seed_all
 
 
@@ -351,3 +354,100 @@ def test_vercel_cron_endpoint_security_and_idempotency(db_session: Session) -> N
         )
         assert ok2.status_code == 200
         assert ok2.json()["duplicate_skipped"] is True
+
+
+def test_alert_order_handover_status_and_sarvam_fallback(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify PRICE_ALERT_SENT allows explicit SKU orders, HUMAN_HANDOVER responds cleanly, and Sarvam AI NLU/STT work."""
+    seed_all(db_session)
+    retailer = db_session.scalar(select(Retailer).order_by(Retailer.id))
+    assert retailer is not None
+    conv = Conversation(retailer_id=retailer.id, state="PRICE_ALERT_SENT", context_json={})
+    db_session.add(conv)
+    db_session.commit()
+
+    test_settings = Settings(
+        app_env="test",
+        auto_start_scheduler=False,
+        sarvam_api_key="test_sarvam_key",
+        sarvam_chat_model="deepseekv4.1-flash-1214",
+        sarvam_stt_model="saaras:v4",
+    )
+
+    class _FakeResp:
+        def __init__(self, payload: dict) -> None:
+            self._payload = payload
+            self.status_code = 200
+
+        def json(self) -> dict:
+            return self._payload
+
+    captured_calls: list[tuple[str, dict]] = []
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def post(self, url: str, headers=None, json=None, files=None, data=None):
+            captured_calls.append((url, dict(headers or {})))
+            if url.endswith("/v2/chat/completions"):
+                return _FakeResp(
+                    {
+                        "choices": [
+                            {"message": {"content": '<think>ok</think>```json\n{"intent": "RATE_QUERY", "sku_id": 1, "qty": null}\n```'}}
+                        ]
+                    }
+                )
+            if url.endswith("/speech-to-text"):
+                assert data and data.get("model") == "saaras:v4"
+                assert data.get("mode") == "codemix"
+                return _FakeResp({"transcript": "IFFCO DAP 50kg ka 15 bag order karo"})
+            raise AssertionError(f"Unexpected URL {url}")
+
+    monkeypatch.setattr("app.services.nlu.httpx.Client", _FakeClient)
+    monkeypatch.setattr("app.services.stt.httpx.Client", _FakeClient)
+
+    # 1. Ambiguous phrase triggers Sarvam DeepSeek V4.1 Flash fallback cleanly.
+    products = db_session.scalars(select(Product).order_by(Product.id)).all()
+    nlu_res = HinglishNLU(settings=test_settings).parse("kheti ke liye wahi purana saman batao", products)
+    assert nlu_res.intent == "RATE_QUERY"
+    assert nlu_res.sku_id == 1
+    assert nlu_res.source == "llm_fallback"
+    assert any(u == "https://api.sarvam.ai/v2/chat/completions" for u, _ in captured_calls)
+
+    # 2. Voice bytes route through Sarvam Saaras v4 STT.
+    stt_res = VoiceNoteTranscriber(settings=test_settings).transcribe(audio_bytes=b"OggS-fake", mime_type="audio/ogg")
+    assert stt_res.success is True
+    assert stt_res.provider == "sarvam_saaras"
+    assert "IFFCO DAP 50kg" in stt_res.text
+
+    # 3. Direct explicit order while in PRICE_ALERT_SENT executes order flow cleanly (instead of premature escalation).
+    app = create_app(custom_settings=test_settings)
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    with TestClient(app) as client:
+        r_order = client.post(
+            "/api/simulator/whatsapp",
+            json={"phone": retailer.phone, "body": "20 bag DAP order karein"},
+        )
+        assert r_order.status_code == 200
+        assert "Cart:" in r_order.json()["replies"][0]["body"]
+
+        # Confirm -> AWAITING_UTR -> tapping "1" yields payment prompt instead of generic error.
+        client.post("/api/simulator/whatsapp", json={"phone": retailer.phone, "body": "1"})
+        r_hint = client.post("/api/simulator/whatsapp", json={"phone": retailer.phone, "body": "1"})
+        assert "12-digit UTR" in r_hint.json()["replies"][0]["body"]
+
+        # Explicit "agent" -> HUMAN_HANDOVER -> repeated "2" reminds agent name instead of silence.
+        client.post("/api/simulator/whatsapp", json={"phone": retailer.phone, "body": "agent"})
+        r_repeat = client.post("/api/simulator/whatsapp", json={"phone": retailer.phone, "body": "2"})
+        assert len(r_repeat.json()["replies"]) == 1
+        assert "queue mein hain" in r_repeat.json()["replies"][0]["body"]

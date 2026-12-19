@@ -46,16 +46,41 @@ class VoiceNoteTranscriber:
                 raw_bytes = None
 
         if raw_bytes and self.settings.stt_provider != "offline":
-            if self.settings.openai_api_key:
+            pref = (self.settings.stt_provider or "auto").lower()
+            if self.settings.sarvam_api_key and pref in {"auto", "sarvam"}:
+                text = self._transcribe_sarvam(raw_bytes, mime_type)
+                if text:
+                    return TranscriptionResult(text=text, provider="sarvam_saaras", success=True)
+            if self.settings.openai_api_key and pref in {"auto", "openai"}:
                 text = self._transcribe_whisper(raw_bytes, mime_type)
                 if text:
                     return TranscriptionResult(text=text, provider="openai_whisper", success=True)
-            if self.settings.gemini_api_key:
+            if self.settings.gemini_api_key and pref in {"auto", "gemini"}:
                 text = self._transcribe_gemini(raw_bytes, mime_type)
                 if text:
                     return TranscriptionResult(text=text, provider="gemini_audio", success=True)
 
         return TranscriptionResult(text="", provider="unavailable", success=False)
+
+    def _transcribe_sarvam(self, raw: bytes, mime_type: str) -> str:
+        """Call Sarvam AI Saaras STT API optimized for Hindi/Hinglish code-mixed voice notes."""
+        try:
+            ext = "webm" if "webm" in mime_type else "ogg"
+            with httpx.Client(timeout=15.0) as client:
+                resp = client.post(
+                    "https://api.sarvam.ai/speech-to-text",
+                    headers={"api-subscription-key": self.settings.sarvam_api_key},
+                    files={"file": (f"voice.{ext}", raw, mime_type.split(";")[0])},
+                    data={
+                        "model": self.settings.sarvam_stt_model or "saaras:v4",
+                        "mode": "codemix",
+                    },
+                )
+            if resp.status_code < 300:
+                return str(resp.json().get("transcript", "")).strip()
+        except Exception:
+            pass
+        return ""
 
     def _transcribe_whisper(self, raw: bytes, mime_type: str) -> str:
         """Call OpenAI Whisper API on raw audio bytes."""

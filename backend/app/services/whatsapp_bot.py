@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
 from app.db.models import (
+    Agent,
     ClusterMember,
     Conversation,
     DeliveryRoute,
@@ -171,6 +172,17 @@ class WhatsAppBotEngine:
                 conversation.state = "IDLE"
                 conversation.updated_at = utcnow()
                 return [self._catalog_menu_reply(products, hi, ctx)]
+            if nlu.intent == "ORDER_STATUS":
+                return [BotMessageResult(body=self._format_order_status(db, retailer, hi))]
+            if nlu.intent == "REQUEST_AGENT" or (nlu.intent == "SELECT_OPTION" and nlu.option_number in {2, 3}):
+                assigned = db.get(Agent, conversation.agent_id) if conversation.agent_id else None
+                agent_name = assigned.name if assigned else "Gramik Agent"
+                msg = (
+                    f"Aap pehle se {agent_name} ke queue mein hain. Wo jaldi reply karenge. (Bot menu ke liye 'bot' likhein)"
+                    if hi
+                    else f"You are already connected with {agent_name}. They will reply shortly. (Type 'bot' for menu)"
+                )
+                return [BotMessageResult(body=msg, metadata={"handover": True})]
             # Keep message in agent's queue and notify live console without interrupting!
             realtime_hub.broadcast_sync(
                 "agent_queue_update",
@@ -318,29 +330,28 @@ class WhatsAppBotEngine:
         if state == "PRICE_ALERT_SENT":
             if nlu.intent == "SELECT_OPTION" and nlu.option_number == 1:
                 return self._start_order_qty_flow(db, retailer, conversation, ctx, hi)
-            # M6 rule: replying to a price alert (option 2 OR any free text) hands over to cluster's agent.
-            if (nlu.intent == "SELECT_OPTION" and nlu.option_number == 2) or nlu.intent in {
-                "UNKNOWN",
-                "GREETING",
-                "RATE_QUERY",
-                "PLACE_ORDER",
-            }:
-                if nlu.intent == "RATE_QUERY" and nlu.sku_id:
-                    return self._reply_with_rate(db, retailer, conversation, nlu.sku_id, products, locations, ctx, hi)
-                res = self.handover_service.escalate(
-                    db=db,
-                    retailer=retailer,
-                    conversation=conversation,
-                    reason="replied_to_price_alert",
-                    transport=transport,
-                    send_notice=False,
-                )
-                return [
-                    BotMessageResult(
-                        body=res.bot_notice,
-                        metadata={"handover": True, "is_load_balanced": res.is_load_balanced},
+            # Let explicit SKU rate queries and explicit SKU orders proceed cleanly instead of hijacking to agent.
+            if not (nlu.intent in {"RATE_QUERY", "PLACE_ORDER"} and nlu.sku_id):
+                if (nlu.intent == "SELECT_OPTION" and nlu.option_number == 2) or nlu.intent in {
+                    "UNKNOWN",
+                    "GREETING",
+                    "RATE_QUERY",
+                    "PLACE_ORDER",
+                }:
+                    res = self.handover_service.escalate(
+                        db=db,
+                        retailer=retailer,
+                        conversation=conversation,
+                        reason="replied_to_price_alert",
+                        transport=transport,
+                        send_notice=False,
                     )
-                ]
+                    return [
+                        BotMessageResult(
+                            body=res.bot_notice,
+                            metadata={"handover": True, "is_load_balanced": res.is_load_balanced},
+                        )
+                    ]
 
         if state == "VIEWING_RATE" and nlu.intent == "SELECT_OPTION":
             if nlu.option_number == 1:
@@ -409,6 +420,16 @@ class WhatsAppBotEngine:
             digits_only = re.sub(r"\D", "", text)
             if len(digits_only) == 12:
                 return self._handle_utr_submission(db, retailer, conversation, digits_only, hi)
+            if nlu.intent == "SELECT_OPTION":
+                return [
+                    BotMessageResult(
+                        body=(
+                            "Payment complete karne ke liye 12-digit UTR number bhejein, 'cod' likhein, ya 'status' / 'agent' / naya product naam likhein."
+                            if hi
+                            else "To finish payment, send your 12-digit UTR number, reply 'cod', or type 'status' / 'agent' / any product name."
+                        )
+                    )
+                ]
 
         # ------------------------------------------------------------------
         # 5. General Intents (Place Order, Rate Query, Catalog List, Greeting)
